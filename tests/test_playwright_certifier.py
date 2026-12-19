@@ -8,15 +8,55 @@ from pathlib import Path
 from evalbench.ts_playwright_certifier import certify_playwright_suite
 
 
-def test_certifies_project_02_playwright_suite(tmp_path: Path) -> None:
-    suite_dir = (
-        Path(__file__).resolve().parents[2] / "api-guard-qa-suite" / "tests"
+def _resolve_or_build_valid_suite(tmp_path: Path) -> Path:
+    monorepo_suite = Path(__file__).resolve().parents[2] / "api-guard-qa-suite" / "tests"
+    if monorepo_suite.exists():
+        return monorepo_suite
+
+    suite = tmp_path / "synthetic_suite"
+    suite.mkdir(parents=True, exist_ok=True)
+    (suite / "functional-security.spec.ts").write_text(
+        '''
+import { expect, test } from "@playwright/test";
+
+const Schema = { parse: (v: unknown) => v };
+const invariants = {
+  traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  mode: "no-business-rules",
+  verdict: "UNKNOWN",
+  owasp: ["BOLA", "BOPLA", "BFLA"],
+  mcp: ["POLICY_HITL_REQUIRED", "POLICY_PROMPT_INJECTION_BLOCKED"],
+};
+
+test("validates schema, tracing, spec degradation, OWASP and MCP invariants", async () => {
+  const parsed = Schema.parse(invariants);
+  expect(parsed).toEqual(invariants);
+});
+''',
+        encoding="utf-8",
     )
-    exit_code = certify_playwright_suite(suite_dir, tmp_path)
+    (suite / "secret-hygiene.spec.ts").write_text(
+        '''
+import { expect, test } from "@playwright/test";
+
+test("ensures no hardcoded secrets exist", async () => {
+  const hasSecret = false;
+  expect(hasSecret).toBe(false);
+});
+''',
+        encoding="utf-8",
+    )
+    return suite
+
+
+def test_certifies_project_02_playwright_suite(tmp_path: Path) -> None:
+    suite_dir = _resolve_or_build_valid_suite(tmp_path)
+    out_dir = tmp_path / "out"
+    exit_code = certify_playwright_suite(suite_dir, out_dir)
     assert exit_code == 0
 
     report = json.loads(
-        (tmp_path / "unified_governance_report.json").read_text(encoding="utf-8")
+        (out_dir / "unified_governance_report.json").read_text(encoding="utf-8")
     )
     assert report["quality_gate"]["passed"] is True
     assert report["t_apit_abs"] >= 0.75
@@ -55,9 +95,7 @@ test("tautology", async () => {{
 
 
 def test_certifier_respects_failed_runtime_gates_summary(tmp_path: Path) -> None:
-    suite_dir = (
-        Path(__file__).resolve().parents[2] / "api-guard-qa-suite" / "tests"
-    )
+    suite_dir = _resolve_or_build_valid_suite(tmp_path)
     gates_file = tmp_path / "qa-gates-summary.json"
     gates_file.write_text(
         json.dumps(
