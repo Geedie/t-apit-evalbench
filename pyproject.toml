@@ -8,6 +8,17 @@ version = "1.0.0"
 description = "Multidimensional Reliability & Semantic Oracle Evaluation Benchmark for AI-Generated REST API Tests"
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "Huynh M. Doan" }]
+keywords = ["testing", "api-testing", "llm", "benchmark", "quality-gate", "pytest", "fastapi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -51,11 +62,20 @@ dev = [
 line-length = 100
 target-version = "py311"
 
+[project.urls]
+Homepage = "https://geedie.github.io/t-apit-evalbench/"
+Repository = "https://github.com/Geedie/t-apit-evalbench"
+Documentation = "https://geedie.github.io/t-apit-evalbench/"
+
 [project.scripts]
 t-apit-eval = "evalbench.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["sut*", "generators*", "harness*", "metrics*", "stats*", "evalbench*"]
+
+[tool.setuptools.package-data]
+generators = ["prompts/*.j2"]
+sut = ["tests/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "sut/tests"]

@@ -21,6 +21,8 @@ jobs:
           pip install -e ".[docker]"
       - name: Run unit, fault-catalog & Schemathesis tests
         run: pytest -v --alluredir=reports/allure-results
+      - name: Smoke-check installed CLI (audit-python)
+        run: t-apit-eval audit-python --suite-dir sut/tests --output reports --enforce-gate
       - name: Run T-APIT EvalBench & enforce Quality Gate
         run: python -m evalbench.cli run --provider replay --runs 5 --output reports --enforce-gate
       - name: Upload benchmark artifacts

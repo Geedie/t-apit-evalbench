@@ -9,6 +9,7 @@ import sys
 from itertools import combinations
 from pathlib import Path
 
+from evalbench.py_suite_auditor import audit_python_suite
 from evalbench.ts_playwright_certifier import certify_playwright_suite
 from generators.runner import generate_and_extract
 from harness.pytest_executor import execute_suite_against_benchmark
@@ -519,6 +520,11 @@ def main() -> None:
     cert_p.add_argument("--invariants-config", type=Path, default=None)
     cert_p.add_argument("--output", type=Path, default=Path("reports"))
 
+    audit_p = sub.add_parser("audit-python", help="Audit an external Python pytest API suite")
+    audit_p.add_argument("--suite-dir", type=Path, required=True)
+    audit_p.add_argument("--output", type=Path, default=Path("reports"))
+    audit_p.add_argument("--enforce-gate", action="store_true")
+
     args = parser.parse_args()
     if args.command == "run":
         sys.exit(
@@ -541,6 +547,14 @@ def main() -> None:
                 args.output,
                 gates_summary_path=args.gates_summary,
                 invariants_config_path=args.invariants_config,
+            )
+        )
+    if args.command == "audit-python":
+        sys.exit(
+            audit_python_suite(
+                args.suite_dir,
+                args.output,
+                enforce_gate=args.enforce_gate,
             )
         )
 
