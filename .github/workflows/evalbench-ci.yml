@@ -1,0 +1,119 @@
+name: T-APIT EvalBench CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  evalbench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[docker]"
+      - name: Run unit, fault-catalog & Schemathesis tests
+        run: pytest -v --alluredir=reports/allure-results
+      - name: Run T-APIT EvalBench & enforce Quality Gate
+        run: python -m evalbench.cli run --provider replay --runs 5 --output reports --enforce-gate
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t-apit-evalbench-reports
+          path: reports/
+
+  publish-pages:
+    needs: [evalbench]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download benchmark artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: t-apit-evalbench-reports
+          path: artifacts/reports
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Generate Allure HTML report
+        run: |
+          mkdir -p _site
+          npx --yes allure-commandline@2.32.0 generate artifacts/reports/allure-results --clean -o _site/allure
+      - name: Build GitHub Pages index & copy reports
+        run: |
+          python3 - <<'PY'
+          import html
+          import pathlib
+          import shutil
+
+          site = pathlib.Path("_site")
+          site.mkdir(parents=True, exist_ok=True)
+          (site / ".nojekyll").write_text("", encoding="utf-8")
+
+          report_src = pathlib.Path("artifacts/reports/benchmark_report.md")
+          report_html = ""
+          if report_src.exists():
+              shutil.copy2(report_src, site / "benchmark_report.md")
+              report_html = f'<section><h2>benchmark_report.md (<a href="./benchmark_report.md">raw</a>)</h2><pre>{html.escape(report_src.read_text(encoding="utf-8"))}</pre></section>'
+
+          charts_src = pathlib.Path("artifacts/reports/charts")
+          chart_tags = []
+          if charts_src.exists():
+              charts_dst = site / "charts"
+              charts_dst.mkdir(exist_ok=True)
+              for png in sorted(charts_src.glob("*.png")):
+                  shutil.copy2(png, charts_dst / png.name)
+                  chart_tags.append(f'<figure><img src="./charts/{html.escape(png.name)}" alt="{html.escape(png.name)}"><figcaption>{html.escape(png.name)}</figcaption></figure>')
+
+          charts_html = f'<section><h2>Charts</h2><div class="charts">{"".join(chart_tags)}</div></section>' if chart_tags else ""
+          index_html = f"""<!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>T-APIT EvalBench — Benchmark &amp; Allure Report</title>
+            <style>
+              body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 1040px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1f2328; }}
+              nav a {{ display: inline-block; margin-right: 1rem; padding: 0.45rem 0.8rem; background: #0969da; color: #fff; text-decoration: none; border-radius: 6px; font-weight: 600; }}
+              pre {{ background: #f6f8fa; padding: 1rem; border-radius: 6px; overflow-x: auto; border: 1px solid #d0d7de; }}
+              .charts {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; }}
+              figure {{ margin: 0; border: 1px solid #d0d7de; border-radius: 6px; padding: 0.5rem; background: #fff; }}
+              img {{ max-width: 100%; height: auto; }}
+            </style>
+          </head>
+          <body>
+            <h1>T-APIT EvalBench — CI Report Portal</h1>
+            <nav>
+              <a href="./allure/">Allure HTML Report</a>
+              <a href="./benchmark_report.md">Benchmark Report MD</a>
+            </nav>
+            {report_html}
+            {charts_html}
+          </body>
+          </html>
+          """
+          (site / "index.html").write_text(index_html, encoding="utf-8")
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

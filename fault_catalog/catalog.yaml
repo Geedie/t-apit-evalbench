@@ -1,0 +1,64 @@
+catalog_version: "1.0.0"
+sut_name: "Order & Inventory Microservice"
+invariant: "When any fault F01..F12 is active, the target endpoint returns a schema-valid HTTP 200/201 response (OpenAPI 3.1 compliant) while violating business semantics or DB state."
+faults:
+  - id: F01
+    category: "ConditionalsBoundaryMutator (42.6% blind spot)"
+    endpoint: "POST /orders"
+    defect: "Uses strict inequality '<' instead of '<=' when checking stock, allowing quantity == stock_available + 1."
+    expected_oracle: "Reject with HTTP 400/422 when quantity exceeds stock_available by 1."
+  - id: F02
+    category: "ConditionalsBoundaryMutator (Pagination bounds)"
+    endpoint: "GET /products"
+    defect: "Accepts limit=0 or limit=101 and returns HTTP 200 OK instead of enforcing [1, 100]."
+    expected_oracle: "Reject limit outside [1, 100] with HTTP 422."
+  - id: F03
+    category: "ConditionalsBoundaryMutator (RESTifAI date boundary)"
+    endpoint: "POST /coupons/apply"
+    defect: "Allows coupon where valid_until == valid_from at exact expiration boundary (returns 200 OK)."
+    expected_oracle: "Reject expired boundary coupon with HTTP 400."
+  - id: F04
+    category: "MathMutator (26.0% blind spot)"
+    endpoint: "POST /orders"
+    defect: "Adds shipping_fee (15.00) twice in order_total calculation while returning schema-valid 201."
+    expected_oracle: "Independently compute subtotal - discount + tax + shipping_fee and assert equality."
+  - id: F05
+    category: "MathMutator (Financial rounding)"
+    endpoint: "POST /orders"
+    defect: "Truncates fractional cents on line-item discount so sum(line_items.final_price) != order_total - tax - shipping."
+    expected_oracle: "Assert sum of line item totals matches order breakdown within 0.01 tolerance."
+  - id: F06
+    category: "Multi-Parameter Interaction (RBCTest limitation)"
+    endpoint: "GET /products"
+    defect: "Ignores order=desc when sort_by=price is provided, returning ascending list with 200 OK."
+    expected_oracle: "Assert returned product prices are monotonically non-increasing for order=desc."
+  - id: F07
+    category: "NegateConditionalsMutator (22.7% blind spot)"
+    endpoint: "POST /coupons/apply"
+    defect: "Expired coupon returns HTTP 200 OK with discount_applied=0.0 instead of HTTP 400."
+    expected_oracle: "Assert HTTP 400/422 when applying an expired coupon."
+  - id: F08
+    category: "NegateConditionalsMutator (State machine guard)"
+    endpoint: "PATCH /orders/{id}/cancel"
+    defect: "Allows cancelling an order already in SHIPPED state with HTTP 200 OK."
+    expected_oracle: "Assert HTTP 400/409 when cancelling a SHIPPED order."
+  - id: F09
+    category: "VoidMethodCallMutator + Defects4REST (60% DB blind spot)"
+    endpoint: "POST /orders"
+    defect: "Returns 201 Created without decrementing product.stock_available in SQLite/PostgreSQL."
+    expected_oracle: "Follow POST /orders with GET /products/{id} and assert stock_available decreased by quantity."
+  - id: F10
+    category: "VoidMethodCallMutator (Partial DB commit omitted)"
+    endpoint: "PATCH /orders/{id}/cancel"
+    defect: "Returns 200 OK with status='CANCELLED' in JSON body without committing the status change to DB."
+    expected_oracle: "Follow PATCH /orders/{id}/cancel with GET /orders/{id} and assert persisted status == 'CANCELLED'."
+  - id: F11
+    category: "VoidMethodCallMutator (Soft-delete query filter omitted)"
+    endpoint: "DELETE /products/{id}"
+    defect: "Returns 200 OK with deleted=True but GET /products/{id} still returns 200 OK."
+    expected_oracle: "Follow DELETE /products/{id} with GET /products/{id} and assert HTTP 404."
+  - id: F12
+    category: "Idempotency Violation"
+    endpoint: "POST /orders"
+    defect: "Ignores Idempotency-Key header on replay, creating a duplicate order and decrementing stock twice."
+    expected_oracle: "Send POST /orders twice with same Idempotency-Key; assert identical order_id and single stock decrement."

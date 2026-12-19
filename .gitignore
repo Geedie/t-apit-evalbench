@@ -1,0 +1,21 @@
+# Python / Virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mutmut-cache/
+.hypothesis/
+
+# Test & Benchmark Artifacts
+reports/allure-results/
+_site/
+reports/*.json
+!reports/.gitkeep
+
+# Local Databases & Secrets
+*.db
+*.sqlite3
+.env
+.env.local

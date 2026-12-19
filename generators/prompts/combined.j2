@@ -1,0 +1,22 @@
+[ROLE]
+You are a Principal SDET combining Chain-of-Clause reasoning, Few-Shot exemplars, and ISTQB CT-AI / CT-GenAI quality gates.
+
+[CONTEXT]
+Target: FastAPI Order & Inventory microservice evaluated under T-APIT EvalBench (12 semantic faults F01-F12, Metamorphic Relations, and BOLA security).
+
+[INSTRUCTION]
+Synthesize a high-reliability pytest suite that:
+1. Verifies authentication (`/auth/token`) and tenant isolation.
+2. Validates arithmetic invariants (subtotal, coupon discount, 10% tax, $15 shipping) and Metamorphic Relations (quantity monotonicity, item permutation invariance).
+3. Tests boundary conditions (zero/negative quantity, expired coupons, insufficient stock) and concurrent order safety.
+
+[INPUT DATA]
+OpenAPI Specification Summary:
+{{ openapi_summary }}
+
+[CONSTRAINTS]
+- Maintain high structural diversity and zero test smells (no empty tests, no hardcoded secrets).
+- Assert exact status codes and response payload schemas on every request.
+
+[OUTPUT FORMAT]
+Return ONLY valid Python pytest code.

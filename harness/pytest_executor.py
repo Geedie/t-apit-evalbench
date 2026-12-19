@@ -1,0 +1,356 @@
+"""Fast in-process (and optional subprocess) executor with real middleware & coverage.py metrics."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import inspect
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import coverage
+from fastapi.testclient import TestClient
+
+from harness.container_env import isolated_db_environment
+from sut.app.database import reset_and_seed_db
+from sut.app.fault_flags import ALL_FAULT_IDS, fault_switchboard
+from sut.app.main import create_app
+
+
+class _UnsupportedInProcessSignature(Exception):
+    """Raised when a generated test requires pytest fixtures or parameters not supported in-process."""
+
+
+@dataclass(frozen=True)
+class ExecutionRunOutcome:
+    passed: bool
+    passed_count: int
+    failed_count: int
+    error_count: int
+    raw_returncode: int
+
+
+@dataclass(frozen=True)
+class BenchmarkExecutionResult:
+    raw_pass_rate_s0: float
+    nfr: float
+    passed_clean_s0: bool
+    killed_fault_ids: list[str]
+    operation_coverage: float
+    oc_2xx: float
+    oc_4xx: float
+    line_coverage: float
+    branch_coverage: float
+    d_sc: float
+
+
+def _load_test_functions(test_file: Path):
+    module_name = f"eval_cand_{abs(hash(str(test_file)))}"
+    spec = importlib.util.spec_from_file_location(module_name, str(test_file))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load test module {test_file}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    funcs = [
+        getattr(module, name)
+        for name in dir(module)
+        if name.startswith("test_") and callable(getattr(module, name))
+    ]
+    return funcs
+
+
+def _extract_line_branch_coverage(cov: coverage.Coverage) -> tuple[float, float]:
+    """Computes (line_coverage, branch_coverage) over sut/app/main.py and services.py."""
+    lc = 0.0
+    bc = 0.0
+    data = cov.get_data()
+    total_stmts = 0
+    covered_stmts = 0
+    total_arcs = 0
+    covered_arcs = 0
+    for filename in data.measured_files():
+        if "services.py" not in filename and "main.py" not in filename:
+            continue
+        try:
+            analysis = cov._analyze(filename)
+            stmts = analysis.statements
+            missing = analysis.missing
+            total_stmts += len(stmts)
+            covered_stmts += max(0, len(stmts) - len(missing))
+            if hasattr(analysis, "arc_possibilities"):
+                arcs = analysis.arc_possibilities()
+                m_arcs = analysis.missing_branch_arcs()
+                n_missing_arcs = sum(len(v) for v in m_arcs.values())
+                total_arcs += len(arcs)
+                covered_arcs += max(0, len(arcs) - n_missing_arcs)
+        except Exception:
+            continue
+    if total_stmts > 0:
+        lc = round(covered_stmts / total_stmts, 4)
+    if total_arcs > 0:
+        bc = round(covered_arcs / total_arcs, 4)
+    else:
+        bc = lc
+    return lc, bc
+
+
+def _invoke_test_fn(fn, client: TestClient) -> None:
+    params = list(inspect.signature(fn).parameters.values())
+    if len(params) == 0:
+        coro_or_none = fn()
+    elif len(params) == 1 or "client" in inspect.signature(fn).parameters:
+        if len(params) > 1:
+            raise _UnsupportedInProcessSignature()
+        coro_or_none = fn(client)
+    else:
+        raise _UnsupportedInProcessSignature()
+    if inspect.iscoroutine(coro_or_none):
+        asyncio.run(coro_or_none)
+
+
+def _run_inprocess_once(
+    test_file: Path, *, fault_id: str | None, measure_cov: bool = False
+) -> tuple[bool, dict[str, float], float, float]:
+    """Runs all test_* functions in-process against a clean isolated DB."""
+    app = create_app()
+    tracker = app.state.coverage_tracker
+    tracker.reset()
+    cov: coverage.Coverage | None = None
+    if measure_cov:
+        cov = coverage.Coverage(branch=True, source=["sut/app"], data_file=None)
+        cov.start()
+
+    all_passed = True
+    executed = 0
+    try:
+        funcs = _load_test_functions(test_file)
+        if not funcs:
+            all_passed = False
+        with isolated_db_environment(), fault_switchboard.activate(fault_id):
+            client = TestClient(app)
+            for fn in funcs:
+                reset_and_seed_db()
+                executed += 1
+                try:
+                    _invoke_test_fn(fn, client)
+                except _UnsupportedInProcessSignature:
+                    raise
+                except Exception:
+                    all_passed = False
+    except _UnsupportedInProcessSignature:
+        raise
+    except Exception:
+        all_passed = False
+    finally:
+        if cov is not None:
+            cov.stop()
+
+    oc_summary = tracker.summary()
+    lc, bc = (0.0, 0.0)
+    if cov is not None and executed > 0:
+        lc, bc = _extract_line_branch_coverage(cov)
+
+    return (all_passed and executed > 0), oc_summary, lc, bc
+
+
+def _run_pytest_subprocess(
+    test_file: Path,
+    *,
+    fault_id: str | None,
+    db_path: str,
+    measure_cov: bool = False,
+    cov_data_file: str | None = None,
+    oc_out_file: str | None = None,
+) -> ExecutionRunOutcome:
+    env = os.environ.copy()
+    env["EVALBENCH_DATABASE_URL"] = f"sqlite:///{db_path}"
+    if fault_id:
+        env["EVALBENCH_ACTIVE_FAULT"] = fault_id
+    else:
+        env.pop("EVALBENCH_ACTIVE_FAULT", None)
+
+    project_root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = project_root
+
+    if measure_cov and cov_data_file and oc_out_file:
+        env["EVALBENCH_OC_OUT"] = oc_out_file
+        cmd = [
+            sys.executable,
+            "-m",
+            "coverage",
+            "run",
+            "--branch",
+            "--source=sut/app",
+            f"--data-file={cov_data_file}",
+            "-m",
+            "pytest",
+            str(test_file),
+            "-q",
+            "--tb=no",
+        ]
+    else:
+        env.pop("EVALBENCH_OC_OUT", None)
+        cmd = [sys.executable, "-m", "pytest", str(test_file), "-q", "--tb=no"]
+
+    proc = subprocess.run(
+        cmd,
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    output = proc.stdout + "\n" + proc.stderr
+    m_pass = re.search(r"(\d+)\s+passed", output)
+    m_fail = re.search(r"(\d+)\s+failed", output)
+    m_err = re.search(r"(\d+)\s+error", output)
+    passed_cnt = int(m_pass.group(1)) if m_pass else 0
+    failed_cnt = int(m_fail.group(1)) if m_fail else 0
+    error_cnt = int(m_err.group(1)) if m_err else 0
+
+    return ExecutionRunOutcome(
+        passed=(proc.returncode == 0 and passed_cnt > 0),
+        passed_count=passed_cnt,
+        failed_count=failed_cnt,
+        error_count=error_cnt,
+        raw_returncode=proc.returncode,
+    )
+
+
+def execute_suite_against_benchmark(
+    test_code: str,
+    *,
+    repetitions: int = 5,
+    fault_ids: tuple[str, ...] = ALL_FAULT_IDS,
+    executor_mode: Literal["inprocess", "subprocess"] = "inprocess",
+) -> BenchmarkExecutionResult:
+    """Executes test_code k times on clean S_0 and across faults F01..F12."""
+    with tempfile.TemporaryDirectory(prefix="eval_run_") as tmpdir:
+        test_file = Path(tmpdir) / "test_candidate.py"
+        test_file.write_text(test_code, encoding="utf-8")
+
+        if executor_mode == "inprocess":
+            try:
+                s0_outcomes: list[bool] = []
+                oc_summary = {"oc_2xx": 0.0, "oc_4xx": 0.0, "oc_combined": 0.0}
+                lc = 0.0
+                bc = 0.0
+                for idx in range(repetitions):
+                    passed, oc_rep, rep_lc, rep_bc = _run_inprocess_once(
+                        test_file, fault_id=None, measure_cov=(idx == 0)
+                    )
+                    s0_outcomes.append(passed)
+                    if idx == 0:
+                        oc_summary = oc_rep
+                        lc = rep_lc
+                        bc = rep_bc
+
+                raw_pass_rate_s0 = sum(1 for x in s0_outcomes if x) / max(1, len(s0_outcomes))
+                consistent = all(x == s0_outcomes[0] for x in s0_outcomes)
+                nfr = 1.0 if consistent else 1.0 - (
+                    min(sum(s0_outcomes), len(s0_outcomes) - sum(s0_outcomes)) / len(s0_outcomes)
+                )
+                passed_clean_s0 = all(s0_outcomes)
+
+                killed_faults: list[str] = []
+                if passed_clean_s0 and fault_ids:
+                    for fid in fault_ids:
+                        passed_f, _, _, _ = _run_inprocess_once(
+                            test_file, fault_id=fid, measure_cov=False
+                        )
+                        if not passed_f:
+                            killed_faults.append(fid)
+
+                oc_val = oc_summary["oc_combined"]
+                wb_val = round((lc + bc) / 2.0, 4)
+                d_sc = round(0.5 * oc_val + 0.5 * wb_val, 4)
+                return BenchmarkExecutionResult(
+                    raw_pass_rate_s0=round(raw_pass_rate_s0, 4),
+                    nfr=round(nfr, 4),
+                    passed_clean_s0=passed_clean_s0,
+                    killed_fault_ids=killed_faults,
+                    operation_coverage=oc_val,
+                    oc_2xx=oc_summary["oc_2xx"],
+                    oc_4xx=oc_summary["oc_4xx"],
+                    line_coverage=lc,
+                    branch_coverage=bc,
+                    d_sc=d_sc,
+                )
+            except _UnsupportedInProcessSignature:
+                pass  # Automatically fall back to full pytest subprocess runner
+
+        # Subprocess sandboxed mode (with coverage.py & endpoint coverage sidecar)
+        s0_outcomes = []
+        cov_data_file = os.path.join(tmpdir, ".coverage_s0")
+        oc_out_file = os.path.join(tmpdir, "oc_s0.json")
+        for idx in range(repetitions):
+            db_path = os.path.join(tmpdir, f"s0_run_{idx}.db")
+            outcome = _run_pytest_subprocess(
+                test_file,
+                fault_id=None,
+                db_path=db_path,
+                measure_cov=(idx == 0),
+                cov_data_file=cov_data_file,
+                oc_out_file=oc_out_file,
+            )
+            s0_outcomes.append(outcome.passed)
+
+        oc_summary = {"oc_2xx": 0.0, "oc_4xx": 0.0, "oc_combined": 0.0}
+        if Path(oc_out_file).exists():
+            oc_summary = json.loads(Path(oc_out_file).read_text(encoding="utf-8"))
+
+        lc, bc = (0.0, 0.0)
+        if Path(cov_data_file).exists():
+            cov = coverage.Coverage(data_file=cov_data_file)
+            cov.load()
+            lc, bc = _extract_line_branch_coverage(cov)
+
+        raw_pass_rate_s0 = sum(1 for x in s0_outcomes if x) / max(1, len(s0_outcomes))
+        consistent = all(x == s0_outcomes[0] for x in s0_outcomes)
+        nfr = 1.0 if consistent else 1.0 - (
+            min(sum(s0_outcomes), len(s0_outcomes) - sum(s0_outcomes)) / len(s0_outcomes)
+        )
+        passed_clean_s0 = all(s0_outcomes)
+
+        killed_faults = []
+        if passed_clean_s0 and fault_ids:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = {
+                    pool.submit(
+                        _run_pytest_subprocess,
+                        test_file,
+                        fault_id=fid,
+                        db_path=os.path.join(tmpdir, f"fault_{fid}.db"),
+                    ): fid
+                    for fid in fault_ids
+                }
+                for fut in as_completed(futures):
+                    fid = futures[fut]
+                    outcome = fut.result()
+                    if outcome.failed_count > 0 or outcome.raw_returncode != 0:
+                        killed_faults.append(fid)
+            killed_faults.sort()
+
+        oc_val = float(oc_summary.get("oc_combined", 0.0))
+        wb_val = round((lc + bc) / 2.0, 4)
+        d_sc = round(0.5 * oc_val + 0.5 * wb_val, 4)
+        return BenchmarkExecutionResult(
+            raw_pass_rate_s0=round(raw_pass_rate_s0, 4),
+            nfr=round(nfr, 4),
+            passed_clean_s0=passed_clean_s0,
+            killed_fault_ids=killed_faults,
+            operation_coverage=oc_val,
+            oc_2xx=float(oc_summary.get("oc_2xx", 0.0)),
+            oc_4xx=float(oc_summary.get("oc_4xx", 0.0)),
+            line_coverage=lc,
+            branch_coverage=bc,
+            d_sc=d_sc,
+        )

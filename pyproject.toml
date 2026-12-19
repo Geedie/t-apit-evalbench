@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "t-apit-evalbench"
+version = "1.0.0"
+description = "Multidimensional Reliability & Semantic Oracle Evaluation Benchmark for AI-Generated REST API Tests"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "pydantic>=2.9.0",
+    "sqlalchemy>=2.0.35",
+    "httpx>=0.27.2",
+    "pytest>=8.3.0",
+    "schemathesis>=3.38.0",
+    "jinja2>=3.1.4",
+    "pyyaml>=6.0.2",
+    "scipy>=1.14.0",
+    "numpy>=2.1.0",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
+    "coverage>=7.6.0",
+    "matplotlib>=3.9.0",
+    "allure-pytest>=2.13.5",
+    "pyjwt>=2.9.0",
+]
+
+[project.optional-dependencies]
+docker = [
+    "testcontainers>=4.8.0",
+    "psycopg[binary]>=3.2.0",
+    "redis>=5.0.0",
+]
+eval = [
+    "deepeval>=2.0.0",
+]
+mutation = [
+    "mutmut>=3.0.0",
+]
+dev = [
+    "ruff>=0.7.0",
+    "mypy>=1.12.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[project.scripts]
+t-apit-eval = "evalbench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sut*", "generators*", "harness*", "metrics*", "stats*", "evalbench*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "sut/tests"]
+pythonpath = ["."]
+addopts = "-ra"

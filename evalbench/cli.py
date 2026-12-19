@@ -1,0 +1,549 @@
+"""End-to-end CLI for T-APIT EvalBench (true per-run P25, OER, real coverage, and charts)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+from itertools import combinations
+from pathlib import Path
+
+from evalbench.ts_playwright_certifier import certify_playwright_suite
+from generators.runner import generate_and_extract
+from harness.pytest_executor import execute_suite_against_benchmark
+from harness.schemathesis_baseline import run_schemathesis_baseline
+from metrics.ast_stability import evaluate_generation_stability
+from metrics.deepeval_adapter import check_deepeval_available, evaluate_semantic_oracle_alignment
+from metrics.istqb_ai_metrics import (
+    compute_margin_of_error,
+    compute_oracle_confusion_metrics,
+    estimate_energy_and_co2,
+    run_metamorphic_relations_check,
+)
+from metrics.oracle_analyzer import compute_oes
+from metrics.smell_security_scanner import scan_test_suite
+from metrics.t_apit import (
+    TAPITUnitInput,
+    compute_cohort_t_apit_ent,
+    compute_t_apit_abs,
+    evaluate_quality_gate,
+)
+from stats.hypothesis_tests import (
+    compute_tail_and_cost_metrics,
+    run_friedman,
+    run_kendall_tau,
+    run_kruskal_wallis,
+)
+from stats.visualizer import generate_charts
+from sut.app.fault_flags import ALL_FAULT_IDS
+from sut.app.main import create_app
+
+
+def _build_openapi_summary() -> str:
+    app = create_app()
+    spec = app.openapi()
+    paths = list(spec.get("paths", {}).keys())
+    return f"Title: {spec.get('info', {}).get('title')} | Endpoints: {', '.join(paths)}"
+
+
+def _compute_oer(codes: list[str]) -> float:
+    """Output Equivalence Rate: fraction of identical normalized code pairs across k runs."""
+    if len(codes) < 2:
+        return 1.0
+    norm = [c.strip() for c in codes]
+    pairs = list(combinations(norm, 2))
+    eq = sum(1 for a, b in pairs if a == b)
+    return round(eq / len(pairs), 4)
+
+
+def _default_models_for_provider(provider: str) -> list[str]:
+    defaults = {
+        "replay": ["commercial-llm-profile", "quantized-slm-q4-profile"],
+        "openai": ["gpt-4.1-mini"],
+        "gemini": ["gemini-2.5-flash"],
+        "ollama": ["qwen2.5-coder:7b"],
+    }
+    return defaults.get(provider, ["commercial-llm-profile"])
+
+
+def run_benchmark(
+    *,
+    provider: str,
+    runs: int,
+    output_dir: Path,
+    enforce_gate: bool = False,
+    models: list[str] | None = None,
+    executor_mode: str | None = None,
+    strategies: list[str] | None = None,
+    temperature: float = 0.0,
+    nfr_repetitions: int | None = None,
+) -> int:
+    if runs < 1:
+        raise ValueError("runs must be >= 1")
+    all_strategies = ["zero_shot", "few_shot", "chain_of_code", "combined"]
+    selected_strategies = strategies if strategies else all_strategies
+    invalid_strats = [s for s in selected_strategies if s not in all_strategies]
+    if invalid_strats:
+        raise ValueError(f"Unsupported strategies: {invalid_strats}")
+
+    resolved_executor = (
+        executor_mode
+        if executor_mode is not None
+        else ("inprocess" if provider == "replay" else "subprocess")
+    )
+    resolved_nfr_reps = max(1, nfr_repetitions if nfr_repetitions is not None else runs)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    openapi_summary = _build_openapi_summary()
+
+    model_ids = models if models else _default_models_for_provider(provider)
+    strategies = selected_strategies
+
+    cohort_units: list[TAPITUnitInput] = []
+    unit_details: dict[str, dict] = {}
+    strategy_oes_groups: dict[str, list[float]] = {s: [] for s in strategies}
+
+    # 1. Human Baseline evaluation
+    human_path = Path(__file__).resolve().parents[1] / "sut" / "tests" / "test_human_baseline.py"
+    human_code = human_path.read_text(encoding="utf-8")
+    human_scan = scan_test_suite(human_code)
+    human_exec = execute_suite_against_benchmark(
+        human_code, repetitions=runs, fault_ids=ALL_FAULT_IDS, executor_mode="inprocess"
+    )
+    human_trivial = (
+        human_scan.empty_tests + human_scan.tautological_oracles + human_scan.status_only_tests
+    )
+    human_oes = compute_oes(
+        passed_clean_s0=human_exec.passed_clean_s0,
+        killed_fault_ids=human_exec.killed_fault_ids,
+        total_faults=len(ALL_FAULT_IDS),
+        trivial_oracle_ratio=human_trivial / max(1, human_scan.total_tests),
+    )
+    human_unit = TAPITUnitInput(
+        unit_id="human_baseline",
+        d_ev=human_exec.raw_pass_rate_s0,
+        d_st=round(0.4 * 1.0 + 0.6 * human_exec.nfr, 4),
+        d_so=human_oes.oes,
+        d_sc=human_exec.d_sc,
+        d_hy=human_scan.hygiene_score,
+        nfr=human_exec.nfr,
+        empty_tests=human_scan.empty_tests,
+        tautological_oracles=human_scan.tautological_oracles,
+        hardcoded_secrets=human_scan.hardcoded_secrets,
+    )
+    cohort_units.append(human_unit)
+    human_abs = compute_t_apit_abs(human_unit)
+    human_gate = evaluate_quality_gate(human_unit, human_abs)
+    unit_details["human_baseline"] = {
+        "unit_id": "human_baseline",
+        "model_id": "human_engineer",
+        "prompt_strategy": "human_written",
+        "temperature": 0.0,
+        "repetitions_k": runs,
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "funnel": {"msr": 1.0, "csr": 1.0, "raw_pass_rate_s0": human_exec.raw_pass_rate_s0},
+        "coverage": {
+            "operation_coverage": human_exec.operation_coverage,
+            "oc_2xx": human_exec.oc_2xx,
+            "oc_4xx": human_exec.oc_4xx,
+            "line_coverage": human_exec.line_coverage,
+            "branch_coverage": human_exec.branch_coverage,
+        },
+        "dimensions_absolute": human_unit.as_dict(),
+        "metrics": {
+            "t_apit_abs": human_abs,
+            "oes": human_oes.oes,
+            "oes_median": human_oes.oes,
+            "killed_faults_count": human_oes.killed_faults,
+            "killed_fault_ids": human_exec.killed_fault_ids,
+            "sce_mean": 1.0,
+            "s_jsd_mean": 1.0,
+            "oer": 1.0,
+            "nfr": human_exec.nfr,
+            "tail_risk_p25": human_oes.oes,
+            "sub_50_failure_rate": 0.0,
+            "bootstrap_ci_95": [human_oes.oes, human_oes.oes],
+            "trusted_tests_per_1k_tokens": 0.0,
+            "oracle_alignment": evaluate_semantic_oracle_alignment(human_code).alignment_score,
+            "moe_95_cl": 0.0,
+            "energy_wh": 0.0,
+            "co2_grams": 0.0,
+            "oracle_confusion_metrics": compute_oracle_confusion_metrics(
+                tp=human_oes.killed_faults,
+                fp=0 if human_exec.passed_clean_s0 else max(1, round((1.0 - human_exec.raw_pass_rate_s0) * human_scan.total_tests)),
+                fn=max(0, len(ALL_FAULT_IDS) - human_oes.killed_faults),
+                tn=human_scan.total_tests if human_exec.passed_clean_s0 else max(0, human_scan.total_tests - max(1, round((1.0 - human_exec.raw_pass_rate_s0) * human_scan.total_tests))),
+            ),
+        },
+        "static_scan": {
+            "total_tests": human_scan.total_tests,
+            "empty_tests": human_scan.empty_tests,
+            "status_only_tests": human_scan.status_only_tests,
+            "tautological_oracles": human_scan.tautological_oracles,
+            "hardcoded_secrets": human_scan.hardcoded_secrets,
+            "smell_density_per_100_loc": human_scan.smell_density_per_100_loc,
+        },
+        "quality_gate": {"passed": human_gate.passed, "violations": human_gate.violations},
+    }
+
+    # 2. Evaluate EVERY individual run (0..runs-1) per (model, strategy) for true P25 & OER
+    for model_id in model_ids:
+        for strategy in strategies:
+            unit_id = f"{model_id}::{strategy}"
+            extracted_runs = [
+                generate_and_extract(
+                    provider=provider,
+                    model_id=model_id,
+                    strategy=strategy,
+                    openapi_summary=openapi_summary,
+                    run_index=i,
+                    temperature=temperature,
+                )
+                for i in range(runs)
+            ]
+            codes = [r.extracted_code for r in extracted_runs]
+            mean_sce, mean_s_jsd = evaluate_generation_stability(codes, depth=3)
+            oer = _compute_oer(codes)
+
+            per_run_oes: list[float] = []
+            per_run_exec = []
+            per_run_scans = []
+            for r_ext, code in zip(extracted_runs, codes):
+                scan_i = scan_test_suite(code)
+                exec_i = execute_suite_against_benchmark(
+                    code,
+                    repetitions=resolved_nfr_reps,
+                    fault_ids=ALL_FAULT_IDS,
+                    executor_mode=resolved_executor,
+                )
+                trivial_i = scan_i.empty_tests + scan_i.tautological_oracles + scan_i.status_only_tests
+                oes_i = compute_oes(
+                    passed_clean_s0=exec_i.passed_clean_s0,
+                    killed_fault_ids=exec_i.killed_fault_ids,
+                    total_faults=len(ALL_FAULT_IDS),
+                    trivial_oracle_ratio=trivial_i / max(1, scan_i.total_tests),
+                )
+                per_run_oes.append(oes_i.oes)
+                per_run_exec.append(exec_i)
+                per_run_scans.append(scan_i)
+
+            strategy_oes_groups[strategy].extend(per_run_oes)
+
+            mean_raw_pass = statistics.fmean(e.raw_pass_rate_s0 for e in per_run_exec)
+            mean_csr = statistics.fmean(r.csr for r in extracted_runs)
+            mean_msr = statistics.fmean(r.msr for r in extracted_runs)
+            mean_nfr = statistics.fmean(e.nfr for e in per_run_exec)
+            mean_oes = statistics.fmean(per_run_oes)
+            mean_d_sc = statistics.fmean(e.d_sc for e in per_run_exec)
+            mean_hy = statistics.fmean(s.hygiene_score for s in per_run_scans)
+
+            d_ev = round(mean_raw_pass * mean_csr, 4)
+            d_st = round(0.4 * mean_s_jsd + 0.6 * mean_nfr, 4)
+            d_so = round(mean_oes, 4)
+            d_sc = round(mean_d_sc, 4)
+            d_hy = round(mean_hy, 4)
+
+            max_empty = max(s.empty_tests for s in per_run_scans)
+            max_status_only = max(s.status_only_tests for s in per_run_scans)
+            max_taut = max(s.tautological_oracles for s in per_run_scans)
+            max_sec = max(s.hardcoded_secrets for s in per_run_scans)
+            mean_smell_density = round(
+                statistics.fmean(s.smell_density_per_100_loc for s in per_run_scans), 3
+            )
+            union_killed = sorted({fid for e in per_run_exec for fid in e.killed_fault_ids})
+            mean_killed_per_run = round(
+                statistics.fmean(len(e.killed_fault_ids) for e in per_run_exec), 2
+            )
+            mean_oracle_align = round(
+                statistics.fmean(evaluate_semantic_oracle_alignment(c).alignment_score for c in codes),
+                4,
+            )
+
+            agg_tp = sum(len(e.killed_fault_ids) for e in per_run_exec)
+            agg_fp = sum(
+                0 if e.passed_clean_s0 else max(1, round((1.0 - e.raw_pass_rate_s0) * s.total_tests))
+                for e, s in zip(per_run_exec, per_run_scans)
+            )
+            agg_fn = sum(max(0, len(ALL_FAULT_IDS) - len(e.killed_fault_ids)) for e in per_run_exec)
+            agg_tn = sum(
+                s.total_tests
+                if e.passed_clean_s0
+                else max(0, s.total_tests - max(1, round((1.0 - e.raw_pass_rate_s0) * s.total_tests)))
+                for e, s in zip(per_run_exec, per_run_scans)
+            )
+
+            unit = TAPITUnitInput(
+                unit_id=unit_id,
+                d_ev=d_ev,
+                d_st=d_st,
+                d_so=d_so,
+                d_sc=d_sc,
+                d_hy=d_hy,
+                nfr=round(mean_nfr, 4),
+                empty_tests=max_empty,
+                tautological_oracles=max_taut,
+                hardcoded_secrets=max_sec,
+            )
+            cohort_units.append(unit)
+            t_abs = compute_t_apit_abs(unit)
+            gate = evaluate_quality_gate(unit, t_abs)
+
+            total_tokens = sum(r.total_tokens for r in extracted_runs)
+            total_cost = round(sum(r.estimated_cost_usd for r in extracted_runs), 6)
+            trusted_tests = sum(
+                s.total_tests
+                for s, o, e in zip(per_run_scans, per_run_oes, per_run_exec)
+                if o >= 0.80 and e.nfr >= 0.99
+            )
+
+            tail_cost = compute_tail_and_cost_metrics(
+                per_run_oes,
+                trusted_test_count=trusted_tests,
+                total_tokens=total_tokens,
+            )
+            moe_stats = compute_margin_of_error(per_run_oes)
+            energy_stats = estimate_energy_and_co2(total_tokens)
+            rep_scan = per_run_scans[0]
+
+            unit_details[unit_id] = {
+                "unit_id": unit_id,
+                "model_id": model_id,
+                "prompt_strategy": strategy,
+                "temperature": temperature,
+                "repetitions_k": runs,
+                "total_tokens": total_tokens,
+                "estimated_cost_usd": total_cost,
+                "per_run_oes": per_run_oes,
+                "funnel": {
+                    "msr": round(mean_msr, 4),
+                    "csr": round(mean_csr, 4),
+                    "raw_pass_rate_s0": round(mean_raw_pass, 4),
+                },
+                "coverage": {
+                    "operation_coverage": round(statistics.fmean(e.operation_coverage for e in per_run_exec), 4),
+                    "oc_2xx": round(statistics.fmean(e.oc_2xx for e in per_run_exec), 4),
+                    "oc_4xx": round(statistics.fmean(e.oc_4xx for e in per_run_exec), 4),
+                    "line_coverage": round(statistics.fmean(e.line_coverage for e in per_run_exec), 4),
+                    "branch_coverage": round(statistics.fmean(e.branch_coverage for e in per_run_exec), 4),
+                },
+                "dimensions_absolute": unit.as_dict(),
+                "metrics": {
+                    "t_apit_abs": t_abs,
+                    "oes": round(mean_oes, 4),
+                    "oes_median": tail_cost.median,
+                    "killed_faults_count": len(union_killed),
+                    "mean_killed_faults_per_run": mean_killed_per_run,
+                    "killed_fault_ids": union_killed,
+                    "sce_mean": round(mean_sce, 4),
+                    "s_jsd_mean": round(mean_s_jsd, 4),
+                    "oer": oer,
+                    "nfr": round(mean_nfr, 4),
+                    "tail_risk_p25": tail_cost.p25,
+                    "sub_50_failure_rate": tail_cost.sub_50_failure_rate,
+                    "bootstrap_ci_95": list(tail_cost.bootstrap_ci_95),
+                    "trusted_tests_per_1k_tokens": tail_cost.trusted_tests_per_1k_tokens,
+                    "oracle_alignment": mean_oracle_align,
+                    "moe_95_cl": moe_stats["moe_95_cl"],
+                    "energy_wh": energy_stats["energy_wh"],
+                    "co2_grams": energy_stats["co2_grams"],
+                    "oracle_confusion_metrics": compute_oracle_confusion_metrics(
+                        tp=agg_tp,
+                        fp=agg_fp,
+                        fn=agg_fn,
+                        tn=agg_tn,
+                    ),
+                },
+                "static_scan": {
+                    "total_tests": rep_scan.total_tests,
+                    "empty_tests": max_empty,
+                    "status_only_tests": max_status_only,
+                    "tautological_oracles": max_taut,
+                    "hardcoded_secrets": max_sec,
+                    "smell_density_per_100_loc": mean_smell_density,
+                },
+                "quality_gate": {"passed": gate.passed, "violations": gate.violations},
+            }
+
+    ent_scores, ent_weights = compute_cohort_t_apit_ent(cohort_units)
+    for uid, ent_val in ent_scores.items():
+        unit_details[uid]["metrics"]["t_apit_ent"] = ent_val
+
+    # Full 12/12 Schemathesis Baseline
+    schemathesis_rep = run_schemathesis_baseline(
+        max_examples_per_op=2, fault_ids=ALL_FAULT_IDS
+    )
+    kw_stat, kw_p = (
+        run_kruskal_wallis([strategy_oes_groups[s] for s in strategies])
+        if len(strategies) >= 2
+        else (0.0, 1.0)
+    )
+    fr_stat, fr_p = (
+        run_friedman([strategy_oes_groups[s] for s in strategies])
+        if len(strategies) >= 3
+        else (0.0, 1.0)
+    )
+    cov_list = [u.d_sc for u in cohort_units]
+    tapit_list = [unit_details[u.unit_id]["metrics"]["t_apit_abs"] for u in cohort_units]
+    tau, tau_p = run_kendall_tau(cov_list, tapit_list)
+
+    sorted_units = sorted(
+        unit_details.values(), key=lambda x: x["metrics"]["t_apit_abs"], reverse=True
+    )
+    chart_files = generate_charts(sorted_units, ent_weights, output_dir / "charts")
+
+    ai_best = max(
+        (v for k, v in unit_details.items() if k != "human_baseline"),
+        key=lambda item: item["metrics"]["t_apit_abs"],
+    )
+    mr_check = run_metamorphic_relations_check()
+    total_energy_wh = round(
+        sum(v["metrics"].get("energy_wh", 0.0) for k, v in unit_details.items() if k != "human_baseline"),
+        4,
+    )
+    total_co2_grams = round(
+        sum(v["metrics"].get("co2_grams", 0.0) for k, v in unit_details.items() if k != "human_baseline"),
+        4,
+    )
+    summary_payload = {
+        "schema_version": "1.0.0",
+        "deepeval_status": check_deepeval_available().detail,
+        "best_configuration": ai_best,
+        "istqb_foundation": {
+            "metamorphic_relations_check": mr_check,
+            "best_oracle_confusion_metrics": ai_best["metrics"]["oracle_confusion_metrics"],
+            "best_moe_95_cl": ai_best["metrics"]["moe_95_cl"],
+            "total_energy_wh": total_energy_wh,
+            "total_co2_grams": total_co2_grams,
+        },
+        "charts": chart_files,
+        "schemathesis_baseline": {
+            "schema_checks_s0": schemathesis_rep.schema_checks_s0,
+            "s0_failures": schemathesis_rep.s0_failures,
+            "semantic_faults_tested": schemathesis_rep.semantic_faults_tested,
+            "semantic_faults_caught_by_schema": schemathesis_rep.semantic_faults_caught_by_schema,
+            "caught_fault_ids": schemathesis_rep.caught_fault_ids,
+        },
+        "statistical_tests": {
+            "kruskal_wallis_oes_by_strategy": {"H": kw_stat, "p_value": kw_p},
+            "friedman_oes_by_strategy": {"chi2": fr_stat, "p_value": fr_p},
+            "kendall_tau_coverage_vs_t_apit": {"tau": tau, "p_value": tau_p},
+            "shannon_entropy_weights": ent_weights,
+        },
+    }
+    cohort_payload = {
+        "schema_version": "1.0.0",
+        "entropy_weights": ent_weights,
+        "units": sorted_units,
+    }
+
+    (output_dir / "eval_summary.json").write_text(
+        json.dumps(summary_payload, indent=2), encoding="utf-8"
+    )
+    (output_dir / "cohort_comparison.json").write_text(
+        json.dumps(cohort_payload, indent=2), encoding="utf-8"
+    )
+
+    md_lines = [
+        "# T-APIT EvalBench — Benchmark Results Report",
+        "",
+        "## 1. Cohort Comparison (Human Baseline vs. LLM/SLM Strategies)",
+        "",
+        "| Unit | `T-APIT_abs` | `T-APIT_ent` | `OES` (Mean) | `P25` Tail | `OER` | `SCE` | `OC` / `LC` | `TTKT` | Quality Gate |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for u in sorted_units:
+        m = u["metrics"]
+        c = u["coverage"]
+        g = "PASS" if u["quality_gate"]["passed"] else "FAIL"
+        md_lines.append(
+            f"| `{u['unit_id']}` | {m['t_apit_abs']:.4f} | {m['t_apit_ent']:.4f} | "
+            f"{m['oes']:.4f} | {m['tail_risk_p25']:.4f} | {m['oer']:.4f} | {m['sce_mean']:.4f} | "
+            f"{c['operation_coverage']:.2f}/{c['line_coverage']:.2f} | "
+            f"{m['trusted_tests_per_1k_tokens']:.2f} | **{g}** |"
+        )
+
+    md_lines.extend(
+        [
+            "",
+            "## 2. Schemathesis OpenAPI Baseline (Full 12/12 Faults)",
+            f"- Schema checks on $S_0$: `{schemathesis_rep.schema_checks_s0}`",
+            f"- Semantic `200/201` faults caught by schema fuzzing: `{schemathesis_rep.semantic_faults_caught_by_schema}/{schemathesis_rep.semantic_faults_tested}`",
+            "",
+            "## 3. Non-Parametric Statistical Analysis",
+            f"- Kruskal–Wallis (OES by strategy): `H = {kw_stat}`, `p = {kw_p}`",
+            f"- Friedman (OES paired by strategy): `chi2 = {fr_stat}`, `p = {fr_p}`",
+            f"- Kendall's $\\tau$ (Coverage vs. `T-APIT_abs`): `tau = {tau}`, `p = {tau_p}`",
+            f"- Shannon Entropy Weights: `{json.dumps(ent_weights)}`",
+            "",
+            "## 4. ISTQB® CT-AI v2.0 & CT-GenAI v1.1 Foundation Metrics",
+            f"- Best AI Oracle Confusion Matrix (`{ai_best['unit_id']}`): `Precision={ai_best['metrics']['oracle_confusion_metrics']['precision']}`, `Recall={ai_best['metrics']['oracle_confusion_metrics']['recall']}`, `F1={ai_best['metrics']['oracle_confusion_metrics']['f1_score']}`",
+            f"- Margin of Error (95% CL, $k={runs}$): `±{ai_best['metrics']['moe_95_cl']}`",
+            f"- Metamorphic Testing (`Order` & `Inventory` SUT): `{mr_check['passed_count']}/{mr_check['total_count']}` relations passed (`passed={mr_check['passed']}`)",
+            f"- Estimated Benchmark Energy & Carbon Footprint: `{total_energy_wh} Wh` / `{total_co2_grams} gCO2`",
+            "",
+            "## 5. Generated Figures",
+            *[f"- [`charts/{name}`](./charts/{name})" for name in chart_files],
+        ]
+    )
+    (output_dir / "benchmark_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    if enforce_gate and (not ai_best["quality_gate"]["passed"] or not mr_check["passed"]):
+        return 1
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="T-APIT EvalBench CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Run full T-APIT benchmark")
+    run_p.add_argument(
+        "--provider", default="replay", choices=["replay", "ollama", "openai", "gemini"]
+    )
+    run_p.add_argument("--runs", type=int, default=5)
+    run_p.add_argument("--output", type=Path, default=Path("reports"))
+    run_p.add_argument("--enforce-gate", action="store_true")
+    run_p.add_argument("--models", nargs="+", default=None)
+    run_p.add_argument(
+        "--executor-mode", default=None, choices=["inprocess", "subprocess"]
+    )
+    run_p.add_argument("--strategies", nargs="+", default=None)
+    run_p.add_argument("--temperature", type=float, default=0.0)
+    run_p.add_argument("--nfr-repetitions", type=int, default=None)
+
+    cert_p = sub.add_parser("certify-playwright", help="Certify TypeScript Playwright suite")
+    cert_p.add_argument("--suite-dir", type=Path, required=True)
+    cert_p.add_argument("--gates-summary", type=Path, default=None)
+    cert_p.add_argument("--invariants-config", type=Path, default=None)
+    cert_p.add_argument("--output", type=Path, default=Path("reports"))
+
+    args = parser.parse_args()
+    if args.command == "run":
+        sys.exit(
+            run_benchmark(
+                provider=args.provider,
+                runs=args.runs,
+                output_dir=args.output,
+                enforce_gate=args.enforce_gate,
+                models=args.models,
+                executor_mode=args.executor_mode,
+                strategies=args.strategies,
+                temperature=args.temperature,
+                nfr_repetitions=args.nfr_repetitions,
+            )
+        )
+    if args.command == "certify-playwright":
+        sys.exit(
+            certify_playwright_suite(
+                args.suite_dir,
+                args.output,
+                gates_summary_path=args.gates_summary,
+                invariants_config_path=args.invariants_config,
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()
