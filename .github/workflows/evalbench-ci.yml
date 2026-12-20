@@ -4,17 +4,22 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   evalbench:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: ".python-version"
           cache: "pip"
       - name: Install dependencies
         run: |
@@ -22,6 +27,12 @@ jobs:
           pip install -e ".[docker,dev]"
       - name: Run ruff lint check
         run: ruff check .
+      - name: Run mypy type check
+        run: mypy evalbench metrics harness sut
+      - name: Check continuous OpenAPI spec-test drift
+        run: |
+          t-apit-eval check-drift --sut order_inventory --enforce-gate --output reports
+          t-apit-eval check-drift --sut petclinic --enforce-gate --output reports/petclinic
       - name: Run unit, fault-catalog & Schemathesis tests
         run: pytest -v --alluredir=reports/allure-results
       - name: Smoke-check installed CLI (audit-python + SARIF)
@@ -40,6 +51,7 @@ jobs:
   docker-image:
     needs: [evalbench]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -59,6 +71,14 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Verify container entrypoint
         run: docker run --rm t-apit-evalbench:smoke --help
+      - name: Trivy scan runtime image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "t-apit-evalbench:smoke"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
       - name: Log in to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.fork != true
         uses: docker/login-action@v3
@@ -74,6 +94,8 @@ jobs:
           target: runtime
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: true
+          sbom: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/t-apit-evalbench:latest
             ghcr.io/${{ github.repository_owner }}/t-apit-evalbench:${{ github.sha }}

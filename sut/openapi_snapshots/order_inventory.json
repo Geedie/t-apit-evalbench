@@ -1,0 +1,78 @@
+{
+  "DELETE /products/{product_id}": {
+    "request_required": [],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "GET /orders/{order_id}": {
+    "request_required": [],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "GET /products": {
+    "request_required": [],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "GET /products/{product_id}": {
+    "request_required": [],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "PATCH /orders/{order_id}/cancel": {
+    "request_required": [],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "POST /auth/token": {
+    "request_required": [
+      "password",
+      "username"
+    ],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "POST /coupons/apply": {
+    "request_required": [
+      "code",
+      "subtotal"
+    ],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "POST /orders": {
+    "request_required": [
+      "items"
+    ],
+    "response_codes": [
+      "201",
+      "422"
+    ]
+  },
+  "POST /products": {
+    "request_required": [
+      "name",
+      "price",
+      "sku",
+      "stock_available"
+    ],
+    "response_codes": [
+      "201",
+      "422"
+    ]
+  }
+}

@@ -10,6 +10,8 @@ __pycache__/
 
 # Test & Benchmark Artifacts
 reports/allure-results/
+reports/petclinic/
+reports/spec_drift_report.md
 _site/
 reports/*.json
 !reports/.gitkeep

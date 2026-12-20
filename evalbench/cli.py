@@ -11,6 +11,7 @@ from pathlib import Path
 
 from evalbench.py_suite_auditor import audit_python_suite
 from evalbench.reporting import write_benchmark_reports
+from evalbench.spec_drift import check_sut_drift
 from evalbench.ts_playwright_certifier import certify_playwright_suite
 from generators.runner import ExtractedSuite, generate_and_extract
 from harness.pytest_executor import execute_suite_against_benchmark
@@ -568,6 +569,16 @@ def main() -> None:
     audit_p.add_argument("--sarif", action="store_true")
     audit_p.add_argument("--execute", action="store_true")
 
+    drift_p = sub.add_parser("check-drift", help="Detect OpenAPI spec-vs-test drift")
+    drift_p.add_argument(
+        "--sut", default="order_inventory", choices=["order_inventory", "petclinic"]
+    )
+    drift_p.add_argument("--baseline", type=Path, default=None)
+    drift_p.add_argument("--suite-dir", type=Path, default=None)
+    drift_p.add_argument("--output", type=Path, default=None)
+    drift_p.add_argument("--update-baseline", action="store_true")
+    drift_p.add_argument("--enforce-gate", action="store_true")
+
     args = parser.parse_args()
     if args.command == "run":
         sys.exit(
@@ -607,6 +618,17 @@ def main() -> None:
                 execute=args.execute,
             )
         )
+    if args.command == "check-drift":
+        code, report = check_sut_drift(
+            args.sut,
+            baseline_path=args.baseline,
+            suite_dir=args.suite_dir,
+            output_dir=args.output,
+            update_baseline=args.update_baseline,
+            enforce_gate=args.enforce_gate,
+        )
+        print(json.dumps(report, indent=2))
+        sys.exit(code)
 
 
 if __name__ == "__main__":

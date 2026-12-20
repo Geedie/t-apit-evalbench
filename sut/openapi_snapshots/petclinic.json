@@ -1,0 +1,43 @@
+{
+  "GET /api/pets/{pet_id}/visits": {
+    "request_required": [],
+    "response_codes": [
+      "200",
+      "422"
+    ]
+  },
+  "POST /api/owners": {
+    "request_required": [
+      "city",
+      "name"
+    ],
+    "response_codes": [
+      "201",
+      "422"
+    ]
+  },
+  "POST /api/pets": {
+    "request_required": [
+      "age_years",
+      "birth_date",
+      "microchip",
+      "name",
+      "owner_id"
+    ],
+    "response_codes": [
+      "201",
+      "422"
+    ]
+  },
+  "POST /api/visits": {
+    "request_required": [
+      "description",
+      "pet_id",
+      "visit_date"
+    ],
+    "response_codes": [
+      "201",
+      "422"
+    ]
+  }
+}

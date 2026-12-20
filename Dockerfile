@@ -2,6 +2,8 @@ FROM python:3.12-slim AS base
 
 LABEL org.opencontainers.image.title="t-apit-evalbench" \
       org.opencontainers.image.description="Multidimensional Reliability & Semantic Oracle Evaluation Benchmark for AI-Generated REST API Tests" \
+      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.source="https://github.com/Geedie/t-apit-evalbench" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

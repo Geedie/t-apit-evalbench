@@ -2,12 +2,15 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import hmac
 import os
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from sut.app import services
@@ -25,8 +28,19 @@ from sut.app.schemas import (
     TokenResponse,
 )
 
-JWT_SECRET = os.getenv("EVALBENCH_JWT_SECRET", "evalbench-local-dev-signing-key-2026")
+_DEV_FALLBACK_JWT_SECRET = "evalbench-local-dev-signing-key-2026"
 JWT_ALGORITHM = "HS256"
+
+
+def _resolve_jwt_secret() -> str:
+    configured = os.getenv("EVALBENCH_JWT_SECRET", "")
+    if os.getenv("EVALBENCH_ENV", "").lower() == "production":
+        if len(configured) < 32:
+            raise RuntimeError(
+                "EVALBENCH_JWT_SECRET (>= 32 chars) must be set when EVALBENCH_ENV=production"
+            )
+        return configured
+    return configured if configured else _DEV_FALLBACK_JWT_SECRET
 
 DEMO_USERS: dict[str, tuple[str, str]] = {
     "alice": ("alice-pass", "customer"),
@@ -43,7 +57,9 @@ def _current_user(
     if creds is None:
         raise HTTPException(status_code=401, detail="Missing bearer token")
     try:
-        payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(
+            creds.credentials, _resolve_jwt_secret(), algorithms=[JWT_ALGORITHM]
+        )
         return {"username": str(payload["sub"]), "role": str(payload["role"])}
     except jwt.PyJWTError as exc:
         raise HTTPException(status_code=401, detail="Invalid token") from exc
@@ -63,19 +79,47 @@ def create_app() -> FastAPI:
         lifespan=_lifespan,
     )
 
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok"}
+        return {
+            "status": "ok",
+            "service": "order-inventory-sut",
+            "version": app.version,
+        }
+
+    @app.get("/readyz")
+    def readyz(db: Annotated[Session, Depends(get_db)]):
+        try:
+            db.execute(text("SELECT 1"))
+        except Exception as exc:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "database": "error", "detail": str(exc)},
+            )
+        return {
+            "status": "ready",
+            "database": "ok",
+            "version": app.version,
+        }
 
     @app.post("/auth/token", response_model=TokenResponse)
     def issue_token(payload: TokenRequest) -> TokenResponse:
         user_entry = DEMO_USERS.get(payload.username)
-        if user_entry is None or user_entry[0] != payload.password:
+        if user_entry is None or not hmac.compare_digest(user_entry[0], payload.password):
             raise HTTPException(status_code=401, detail="Invalid credentials")
         exp = datetime.now(timezone.utc) + timedelta(hours=2)
         token = jwt.encode(
             {"sub": payload.username, "role": user_entry[1], "exp": exp},
-            JWT_SECRET,
+            _resolve_jwt_secret(),
             algorithm=JWT_ALGORITHM,
         )
         return TokenResponse(access_token=token, role=user_entry[1])
@@ -151,7 +195,7 @@ def create_app() -> FastAPI:
     for route in app.routes:
         path = getattr(route, "path", "")
         methods = getattr(route, "methods", None) or set()
-        if path in ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/health"):
+        if path in ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/health", "/readyz"):
             continue
         for m in methods:
             if m in ("GET", "POST", "PUT", "PATCH", "DELETE"):
