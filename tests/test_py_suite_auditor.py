@@ -45,3 +45,36 @@ def test_tautology():
     assert report["static_summary"]["empty_tests"] == 1
     assert report["static_summary"]["tautological_oracles"] == 1
     assert report["static_summary"]["hardcoded_secrets"] == 1
+
+
+def test_audit_python_diverse_files_not_penalized_and_emits_sarif(tmp_path: Path) -> None:
+    suite_dir = tmp_path / "diverse_tests"
+    suite_dir.mkdir()
+    (suite_dir / "test_alpha.py").write_text(
+        '''
+def test_alpha(client):
+    res = client.get("/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+''',
+        encoding="utf-8",
+    )
+    (suite_dir / "test_beta.py").write_text(
+        '''
+def test_beta(client):
+    for item in ("a", "b"):
+        res = client.post("/orders", json={"item": item, "qty": 1})
+        assert res.status_code == 201
+        assert res.json()["item"] == item
+''',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_diverse"
+    exit_code = audit_python_suite(suite_dir, out_dir, enforce_gate=True, emit_sarif=True)
+    assert exit_code == 0
+    report = json.loads((out_dir / "python_audit_report.json").read_text(encoding="utf-8"))
+    assert report["structural_metrics"]["note"] == "cross_file_structural_similarity_informational"
+    assert report["t_apit_abs"] >= 0.75
+    sarif = json.loads((out_dir / "python_audit_report.sarif.json").read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["results"] == []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import pytest
 
 from evalbench.ts_playwright_certifier import certify_playwright_suite
 
@@ -138,3 +139,43 @@ test("status only check", async ({ request }) => {
     assert not any(report["invariants"].values())
     assert report["static_summary"]["status_only_tests"] == 1
     assert report["t_apit_abs"] < 0.75
+
+
+def test_certifier_blocks_title_spoofing_and_detects_api_key_and_emits_sarif(tmp_path: Path) -> None:
+    suite_dir = tmp_path / "spoof_suite"
+    suite_dir.mkdir()
+    secret_assign = "api_" + 'key = "super_secret_value_1234"'
+    (suite_dir / "spoof.spec.ts").write_text(
+        f'''
+import {{ expect, test }} from "@playwright/test";
+const cfg = "{secret_assign}";
+test("BOLA BOPLA BFLA Schema.parse traceparent no-business-rules UNKNOWN POLICY_HITL_REQUIRED POLICY_PROMPT_INJECTION_BLOCKED", async ({{ request }}) => {{
+  const res = await request.get("/health");
+  expect(res.status()).toBe(200);
+}});
+''',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_spoof"
+    exit_code = certify_playwright_suite(suite_dir, out_dir, emit_sarif=True)
+    assert exit_code == 1
+    report = json.loads((out_dir / "unified_governance_report.json").read_text(encoding="utf-8"))
+    assert not any(report["invariants"].values())
+    assert report["static_summary"]["hardcoded_secrets"] >= 1
+    assert report["runtime_gates"]["status"] == "not_provided"
+
+    sarif = json.loads((out_dir / "unified_governance_report.sarif.json").read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    assert len(sarif["runs"][0]["results"]) >= 2
+
+
+def test_certifier_validates_gates_summary_existence_and_schema(tmp_path: Path) -> None:
+    suite_dir = _resolve_or_build_valid_suite(tmp_path)
+    missing_gates = tmp_path / "missing.json"
+    with pytest.raises(FileNotFoundError):
+        certify_playwright_suite(suite_dir, tmp_path / "out_missing", gates_summary_path=missing_gates)
+
+    bad_gates = tmp_path / "bad_gates.json"
+    bad_gates.write_text(json.dumps({"all_passed": "yes", "gates": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="all_passed"):
+        certify_playwright_suite(suite_dir, tmp_path / "out_bad", gates_summary_path=bad_gates)

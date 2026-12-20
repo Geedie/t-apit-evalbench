@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import importlib.util
 import inspect
 import json
@@ -22,7 +23,7 @@ from fastapi.testclient import TestClient
 from harness.container_env import isolated_db_environment
 from sut.app.database import reset_and_seed_db
 from sut.app.fault_flags import ALL_FAULT_IDS, fault_switchboard
-from sut.app.main import create_app
+from sut.registry import SUTTarget, get_sut_target
 
 
 class _UnsupportedInProcessSignature(Exception):
@@ -64,11 +65,26 @@ def _load_test_functions(test_file: Path):
         for name in dir(module)
         if name.startswith("test_") and callable(getattr(module, name))
     ]
+    for name in dir(module):
+        if not name.startswith("Test"):
+            continue
+        cls = getattr(module, name)
+        if inspect.isclass(cls):
+            for m_name in dir(cls):
+                if m_name.startswith("test_") and callable(getattr(cls, m_name)):
+                    def _bound(client, _cls=cls, _m_name=m_name):
+                        inst = _cls()
+                        method = getattr(inst, _m_name)
+                        return _invoke_test_fn(method, client)
+                    funcs.append(_bound)
     return funcs
 
 
-def _extract_line_branch_coverage(cov: coverage.Coverage) -> tuple[float, float]:
-    """Computes (line_coverage, branch_coverage) over sut/app/main.py and services.py."""
+def _extract_line_branch_coverage(
+    cov: coverage.Coverage,
+    file_markers: tuple[str, ...] = ("services.py", "main.py"),
+) -> tuple[float, float]:
+    """Computes (line_coverage, branch_coverage) over target SUT source files."""
     lc = 0.0
     bc = 0.0
     data = cov.get_data()
@@ -77,7 +93,7 @@ def _extract_line_branch_coverage(cov: coverage.Coverage) -> tuple[float, float]
     total_arcs = 0
     covered_arcs = 0
     for filename in data.measured_files():
-        if "services.py" not in filename and "main.py" not in filename:
+        if not any(marker in filename for marker in file_markers):
             continue
         try:
             analysis = cov._analyze(filename)
@@ -116,16 +132,36 @@ def _invoke_test_fn(fn, client: TestClient) -> None:
         asyncio.run(coro_or_none)
 
 
+def _resolve_coverage_source(coverage_source: str) -> str:
+    """Resolves coverage source to the actually imported package directory (supports wheel & editable installs)."""
+    mod_name = coverage_source.strip("/").replace("/", ".")
+    if mod_name:
+        try:
+            mod = importlib.import_module(mod_name)
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file:
+                return str(Path(mod_file).resolve().parent)
+        except Exception:
+            pass
+    return str(Path(__file__).resolve().parents[1] / coverage_source)
+
+
 def _run_inprocess_once(
-    test_file: Path, *, fault_id: str | None, measure_cov: bool = False
+    test_file: Path,
+    *,
+    fault_id: str | None,
+    measure_cov: bool = False,
+    target: SUTTarget | None = None,
 ) -> tuple[bool, dict[str, float], float, float]:
-    """Runs all test_* functions in-process against a clean isolated DB."""
-    app = create_app()
+    """Runs all test_* functions in-process against a clean isolated SUT."""
+    sut_target = target or get_sut_target("order_inventory")
+    app = sut_target.create_app_fn(fault_id)
     tracker = app.state.coverage_tracker
     tracker.reset()
     cov: coverage.Coverage | None = None
     if measure_cov:
-        cov = coverage.Coverage(branch=True, source=["sut/app"], data_file=None)
+        resolved_source = _resolve_coverage_source(sut_target.coverage_source)
+        cov = coverage.Coverage(branch=True, source=[resolved_source], data_file=None)
         cov.start()
 
     all_passed = True
@@ -134,10 +170,24 @@ def _run_inprocess_once(
         funcs = _load_test_functions(test_file)
         if not funcs:
             all_passed = False
-        with isolated_db_environment(), fault_switchboard.activate(fault_id):
-            client = TestClient(app)
+        if sut_target.needs_db_reset:
+            with isolated_db_environment(), fault_switchboard.activate(fault_id):
+                client = TestClient(app)
+                for fn in funcs:
+                    reset_and_seed_db()
+                    executed += 1
+                    try:
+                        _invoke_test_fn(fn, client)
+                    except _UnsupportedInProcessSignature:
+                        raise
+                    except Exception:
+                        all_passed = False
+        else:
             for fn in funcs:
-                reset_and_seed_db()
+                fn_app = sut_target.create_app_fn(fault_id)
+                fn_tracker = fn_app.state.coverage_tracker
+                fn_tracker.reset()
+                client = TestClient(fn_app)
                 executed += 1
                 try:
                     _invoke_test_fn(fn, client)
@@ -145,6 +195,11 @@ def _run_inprocess_once(
                     raise
                 except Exception:
                     all_passed = False
+                finally:
+                    for key in getattr(fn_tracker, "hit_2xx", set()):
+                        tracker.hit_2xx.add(key)
+                    for key in getattr(fn_tracker, "hit_4xx", set()):
+                        tracker.hit_4xx.add(key)
     except _UnsupportedInProcessSignature:
         raise
     except Exception:
@@ -156,9 +211,92 @@ def _run_inprocess_once(
     oc_summary = tracker.summary()
     lc, bc = (0.0, 0.0)
     if cov is not None and executed > 0:
-        lc, bc = _extract_line_branch_coverage(cov)
+        lc, bc = _extract_line_branch_coverage(cov, sut_target.coverage_file_markers)
 
     return (all_passed and executed > 0), oc_summary, lc, bc
+
+
+_SANDBOX_ENV_ALLOWLIST = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "PYTHONUTF8",
+    "SUT_TEST_USER",
+    "SUT_TEST_PASS",
+)
+
+
+def _build_sandbox_env(
+    *,
+    project_root: str,
+    db_path: str,
+    fault_id: str | None,
+    oc_out_file: str | None,
+) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in _SANDBOX_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+
+    external_db_url = os.environ.get("EVALBENCH_DATABASE_URL", "")
+    db_mode = os.environ.get("EVALBENCH_DB_MODE", "sqlite").strip().lower()
+    if external_db_url and (db_mode == "testcontainers" or not external_db_url.startswith("sqlite")):
+        env["EVALBENCH_DATABASE_URL"] = external_db_url
+    else:
+        env["EVALBENCH_DATABASE_URL"] = f"sqlite:///{db_path}"
+
+    if fault_id:
+        env["EVALBENCH_ACTIVE_FAULT"] = fault_id
+    env["PYTHONPATH"] = project_root
+    if oc_out_file:
+        env["EVALBENCH_OC_OUT"] = oc_out_file
+    return env
+
+
+def _generate_conftest_source(sut_name: str) -> str:
+    if sut_name == "petclinic":
+        return """from __future__ import annotations
+import os
+import pytest
+from fastapi.testclient import TestClient
+from sut.external_petclinic.app import create_petclinic_app
+
+@pytest.fixture()
+def client() -> TestClient:
+    app = create_petclinic_app(active_fault=os.getenv("EVALBENCH_ACTIVE_FAULT"))
+    return TestClient(app)
+"""
+    return """from __future__ import annotations
+import os
+import pytest
+from fastapi.testclient import TestClient
+from sut.app.database import reset_and_seed_db
+from sut.app.main import create_app
+
+@pytest.fixture()
+def client() -> TestClient:
+    app = create_app()
+    reset_and_seed_db()
+    return TestClient(app)
+
+@pytest.fixture()
+def auth_headers(client: TestClient) -> dict[str, str]:
+    u = os.getenv("SUT_TEST_USER", "alice")
+    p = os.getenv("SUT_TEST_PASS", "alice-pass")
+    resp = client.post("/auth/token", json={"username": u, "password": p})
+    tok = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {tok}"}
+"""
 
 
 def _run_pytest_subprocess(
@@ -169,26 +307,27 @@ def _run_pytest_subprocess(
     measure_cov: bool = False,
     cov_data_file: str | None = None,
     oc_out_file: str | None = None,
+    coverage_source: str = "sut/app",
+    timeout_seconds: int = 60,
+    work_dir: Path | None = None,
 ) -> ExecutionRunOutcome:
-    env = os.environ.copy()
-    env["EVALBENCH_DATABASE_URL"] = f"sqlite:///{db_path}"
-    if fault_id:
-        env["EVALBENCH_ACTIVE_FAULT"] = fault_id
-    else:
-        env.pop("EVALBENCH_ACTIVE_FAULT", None)
-
     project_root = str(Path(__file__).resolve().parents[1])
-    env["PYTHONPATH"] = project_root
+    env = _build_sandbox_env(
+        project_root=project_root,
+        db_path=db_path,
+        fault_id=fault_id,
+        oc_out_file=oc_out_file if (measure_cov and cov_data_file and oc_out_file) else None,
+    )
 
     if measure_cov and cov_data_file and oc_out_file:
-        env["EVALBENCH_OC_OUT"] = oc_out_file
+        abs_cov_source = _resolve_coverage_source(coverage_source)
         cmd = [
             sys.executable,
             "-m",
             "coverage",
             "run",
             "--branch",
-            "--source=sut/app",
+            f"--source={abs_cov_source}",
             f"--data-file={cov_data_file}",
             "-m",
             "pytest",
@@ -197,17 +336,26 @@ def _run_pytest_subprocess(
             "--tb=no",
         ]
     else:
-        env.pop("EVALBENCH_OC_OUT", None)
         cmd = [sys.executable, "-m", "pytest", str(test_file), "-q", "--tb=no"]
 
-    proc = subprocess.run(
-        cmd,
-        cwd=project_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(work_dir or test_file.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(1, timeout_seconds),
+        )
+    except subprocess.TimeoutExpired:
+        return ExecutionRunOutcome(
+            passed=False,
+            passed_count=0,
+            failed_count=0,
+            error_count=1,
+            raw_returncode=124,
+        )
+
     output = proc.stdout + "\n" + proc.stderr
     m_pass = re.search(r"(\d+)\s+passed", output)
     m_fail = re.search(r"(\d+)\s+failed", output)
@@ -225,16 +373,35 @@ def _run_pytest_subprocess(
     )
 
 
+def _compute_nfr(s0_outcomes: list[bool]) -> float:
+    if not s0_outcomes:
+        return 0.0
+    pass_count = sum(1 for x in s0_outcomes if x)
+    if pass_count == 0:
+        return 0.0
+    consistent = all(x == s0_outcomes[0] for x in s0_outcomes)
+    if consistent:
+        return 1.0
+    return 1.0 - (min(pass_count, len(s0_outcomes) - pass_count) / len(s0_outcomes))
+
+
 def execute_suite_against_benchmark(
     test_code: str,
     *,
     repetitions: int = 5,
     fault_ids: tuple[str, ...] = ALL_FAULT_IDS,
     executor_mode: Literal["inprocess", "subprocess"] = "inprocess",
+    sut_name: str = "order_inventory",
+    timeout_seconds: int = 60,
 ) -> BenchmarkExecutionResult:
-    """Executes test_code k times on clean S_0 and across faults F01..F12."""
+    """Executes test_code k times on clean S_0 and across target semantic faults."""
+    sut_target = get_sut_target(sut_name)
     with tempfile.TemporaryDirectory(prefix="eval_run_") as tmpdir:
-        test_file = Path(tmpdir) / "test_candidate.py"
+        tmp_path = Path(tmpdir)
+        (tmp_path / "conftest.py").write_text(
+            _generate_conftest_source(sut_name), encoding="utf-8"
+        )
+        test_file = tmp_path / "test_candidate.py"
         test_file.write_text(test_code, encoding="utf-8")
 
         if executor_mode == "inprocess":
@@ -245,7 +412,7 @@ def execute_suite_against_benchmark(
                 bc = 0.0
                 for idx in range(repetitions):
                     passed, oc_rep, rep_lc, rep_bc = _run_inprocess_once(
-                        test_file, fault_id=None, measure_cov=(idx == 0)
+                        test_file, fault_id=None, measure_cov=(idx == 0), target=sut_target
                     )
                     s0_outcomes.append(passed)
                     if idx == 0:
@@ -254,17 +421,14 @@ def execute_suite_against_benchmark(
                         bc = rep_bc
 
                 raw_pass_rate_s0 = sum(1 for x in s0_outcomes if x) / max(1, len(s0_outcomes))
-                consistent = all(x == s0_outcomes[0] for x in s0_outcomes)
-                nfr = 1.0 if consistent else 1.0 - (
-                    min(sum(s0_outcomes), len(s0_outcomes) - sum(s0_outcomes)) / len(s0_outcomes)
-                )
+                nfr = _compute_nfr(s0_outcomes)
                 passed_clean_s0 = all(s0_outcomes)
 
                 killed_faults: list[str] = []
                 if passed_clean_s0 and fault_ids:
                     for fid in fault_ids:
                         passed_f, _, _, _ = _run_inprocess_once(
-                            test_file, fault_id=fid, measure_cov=False
+                            test_file, fault_id=fid, measure_cov=False, target=sut_target
                         )
                         if not passed_f:
                             killed_faults.append(fid)
@@ -300,6 +464,9 @@ def execute_suite_against_benchmark(
                 measure_cov=(idx == 0),
                 cov_data_file=cov_data_file,
                 oc_out_file=oc_out_file,
+                coverage_source=sut_target.coverage_source,
+                timeout_seconds=timeout_seconds,
+                work_dir=tmp_path,
             )
             s0_outcomes.append(outcome.passed)
 
@@ -311,13 +478,10 @@ def execute_suite_against_benchmark(
         if Path(cov_data_file).exists():
             cov = coverage.Coverage(data_file=cov_data_file)
             cov.load()
-            lc, bc = _extract_line_branch_coverage(cov)
+            lc, bc = _extract_line_branch_coverage(cov, sut_target.coverage_file_markers)
 
         raw_pass_rate_s0 = sum(1 for x in s0_outcomes if x) / max(1, len(s0_outcomes))
-        consistent = all(x == s0_outcomes[0] for x in s0_outcomes)
-        nfr = 1.0 if consistent else 1.0 - (
-            min(sum(s0_outcomes), len(s0_outcomes) - sum(s0_outcomes)) / len(s0_outcomes)
-        )
+        nfr = _compute_nfr(s0_outcomes)
         passed_clean_s0 = all(s0_outcomes)
 
         killed_faults = []
@@ -329,6 +493,9 @@ def execute_suite_against_benchmark(
                         test_file,
                         fault_id=fid,
                         db_path=os.path.join(tmpdir, f"fault_{fid}.db"),
+                        coverage_source=sut_target.coverage_source,
+                        timeout_seconds=timeout_seconds,
+                        work_dir=tmp_path,
                     ): fid
                     for fid in fault_ids
                 }

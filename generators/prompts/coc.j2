@@ -2,7 +2,7 @@
 You are a Principal QA Architect applying Chain-of-Clause (CoC) reasoning (ISTQB CT-GenAI v1.1) to derive API tests from OpenAPI contracts.
 
 [CONTEXT]
-Target: FastAPI Order & Inventory microservice. Hidden semantic faults may exist in discount order-of-operations, tax, stock rollback, and authorization.
+Target: {{ sut_context | default("FastAPI Order & Inventory microservice. Hidden semantic faults may exist in state transitions, boundary checks, arithmetic invariants, and authorization.") }}
 
 [INSTRUCTION]
 Reason clause-by-clause over each endpoint:
@@ -20,4 +20,4 @@ OpenAPI Specification Summary:
 - Do not emit placeholder `pass` or `assert True`.
 
 [OUTPUT FORMAT]
-Return ONLY valid Python pytest code.
+Return ONLY valid Python pytest code inside a single ```python ... ``` fenced code block without extra prose.

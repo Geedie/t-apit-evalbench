@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
+from evalbench.reporting import write_sarif_report
 from metrics.ast_stability import evaluate_generation_stability
-from metrics.smell_security_scanner import scan_test_suite
+from metrics.smell_security_scanner import ScanFinding, scan_test_suite
 from metrics.t_apit import TAPITUnitInput, compute_t_apit_abs, evaluate_quality_gate
 
 
@@ -31,6 +34,8 @@ def audit_python_suite(
     output_dir: Path,
     *,
     enforce_gate: bool = False,
+    emit_sarif: bool = False,
+    execute: bool = False,
 ) -> int:
     """Audits Python pytest API test files and emits python_audit_report.{json,md}."""
     files = _collect_python_test_files(suite_path)
@@ -38,6 +43,7 @@ def audit_python_suite(
 
     codes: list[str] = []
     per_file: list[dict] = []
+    file_findings: list[tuple[str, tuple[ScanFinding, ...]]] = []
     total_tests = 0
     empty_tests = 0
     status_only_tests = 0
@@ -46,7 +52,8 @@ def audit_python_suite(
     hardcoded_secrets = 0
     hardcoded_urls = 0
     total_loc = 0
-    hygiene_scores: list[float] = []
+    weighted_hygiene_sum = 0.0
+    hygiene_weight_sum = 0
 
     base_dir = suite_path.parent if suite_path.is_file() else suite_path
     for fpath in files:
@@ -61,10 +68,14 @@ def audit_python_suite(
         hardcoded_secrets += rep.hardcoded_secrets
         hardcoded_urls += rep.hardcoded_urls
         total_loc += rep.loc
-        hygiene_scores.append(rep.hygiene_score)
+        w = max(1, rep.total_tests)
+        weighted_hygiene_sum += rep.hygiene_score * w
+        hygiene_weight_sum += w
+        rel_file = str(fpath.relative_to(base_dir))
+        file_findings.append((rel_file.replace("\\", "/"), rep.findings))
         per_file.append(
             {
-                "file": str(fpath.relative_to(base_dir)),
+                "file": rel_file,
                 "loc": rep.loc,
                 "total_tests": rep.total_tests,
                 "empty_tests": rep.empty_tests,
@@ -79,18 +90,31 @@ def audit_python_suite(
     mean_sce, mean_s_jsd = (
         evaluate_generation_stability(codes) if len(codes) >= 2 else (1.0, 1.0)
     )
-    mean_hygiene = sum(hygiene_scores) / max(1, len(hygiene_scores))
+    mean_hygiene = weighted_hygiene_sum / max(1, hygiene_weight_sum)
     trivial_tests = empty_tests + tautological_oracles + status_only_tests
     non_trivial_ratio = (
         0.0 if total_tests == 0 else max(0.0, 1.0 - (trivial_tests / total_tests))
     )
 
-    d_ev = 1.0 if total_tests > 0 else 0.0
-    d_st = round(0.4 * mean_s_jsd + 0.6 * d_ev, 4)
+    if execute:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", str(suite_path), "-q", "--tb=short"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        d_ev = 1.0 if proc.returncode == 0 and total_tests > 0 else 0.0
+        nfr = 1.0 if proc.returncode == 0 and total_tests > 0 else 0.0
+        audit_mode = "executed_pytest"
+    else:
+        d_ev = 1.0 if total_tests > 0 else 0.0
+        nfr = 1.0
+        audit_mode = "static_only"
+
+    d_st = round(0.4 * non_trivial_ratio + 0.6 * d_ev, 4)
     d_so = round(non_trivial_ratio, 4)
     d_sc = round(non_trivial_ratio, 4)
     d_hy = round(mean_hygiene, 4)
-    nfr = 1.0
 
     unit = TAPITUnitInput(
         unit_id=f"python-audit::{suite_path.name}",
@@ -109,12 +133,14 @@ def audit_python_suite(
 
     payload = {
         "schema_version": "1.0.0",
+        "mode": audit_mode,
         "suite_path": str(suite_path),
         "files_count": len(files),
         "total_loc": total_loc,
         "structural_metrics": {
             "mean_sce": round(mean_sce, 4),
             "mean_s_jsd": round(mean_s_jsd, 4),
+            "note": "cross_file_structural_similarity_informational",
         },
         "static_summary": {
             "total_tests": total_tests,
@@ -162,6 +188,38 @@ def audit_python_suite(
     (output_dir / "python_audit_report.md").write_text(
         "\n".join(md_lines) + "\n", encoding="utf-8"
     )
+
+    if emit_sarif:
+        sarif_rules = [
+            {"id": "TAPIT-PY-SEC-001", "shortDescription": {"text": "Hardcoded secret literal in Python test"}},
+            {"id": "TAPIT-PY-SMELL-001", "shortDescription": {"text": "Empty Python test function"}},
+            {"id": "TAPIT-PY-SMELL-002", "shortDescription": {"text": "Tautological assertion in Python test"}},
+            {"id": "TAPIT-PY-SMELL-003", "shortDescription": {"text": "Status-only assertion without semantic checks"}},
+        ]
+        sarif_results: list[dict] = []
+        for uri, f_findings in file_findings:
+            for item in f_findings:
+                sarif_results.append(
+                    {
+                        "ruleId": item.rule_id,
+                        "level": "error" if item.rule_id != "TAPIT-PY-SMELL-003" else "warning",
+                        "message": {"text": item.message},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": uri},
+                                    "region": {"startLine": item.line},
+                                }
+                            }
+                        ],
+                    }
+                )
+        write_sarif_report(
+            output_dir / "python_audit_report.sarif.json",
+            tool_name="t-apit-evalbench-python-auditor",
+            rules=sarif_rules,
+            results=sarif_results,
+        )
 
     if enforce_gate and not gate.passed:
         return 1

@@ -71,11 +71,12 @@ Documentation = "https://geedie.github.io/t-apit-evalbench/"
 t-apit-eval = "evalbench.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["sut*", "generators*", "harness*", "metrics*", "stats*", "evalbench*"]
+include = ["sut*", "generators*", "harness*", "metrics*", "stats*", "evalbench*", "fault_catalog*"]
 
 [tool.setuptools.package-data]
 generators = ["prompts/*.j2"]
 sut = ["tests/*.py"]
+fault_catalog = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "sut/tests"]

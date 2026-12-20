@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import os
 from typing import Annotated
 
 import jwt
@@ -24,7 +25,7 @@ from sut.app.schemas import (
     TokenResponse,
 )
 
-JWT_SECRET = "evalbench-local-dev-signing-key-2026"
+JWT_SECRET = os.getenv("EVALBENCH_JWT_SECRET", "evalbench-local-dev-signing-key-2026")
 JWT_ALGORITHM = "HS256"
 
 DEMO_USERS: dict[str, tuple[str, str]] = {
@@ -134,17 +135,17 @@ def create_app() -> FastAPI:
     def get_order(
         order_id: int,
         db: Annotated[Session, Depends(get_db)],
-        _user: Annotated[dict[str, str], Depends(_current_user)],
+        user: Annotated[dict[str, str], Depends(_current_user)],
     ):
-        return services.get_order(db, order_id)
+        return services.get_order(db, order_id, requester=user)
 
     @app.patch("/orders/{order_id}/cancel", response_model=OrderOut)
     def cancel_order(
         order_id: int,
         db: Annotated[Session, Depends(get_db)],
-        _user: Annotated[dict[str, str], Depends(_current_user)],
+        user: Annotated[dict[str, str], Depends(_current_user)],
     ):
-        return services.cancel_order(db, order_id)
+        return services.cancel_order(db, order_id, requester=user)
 
     target_ops: set[tuple[str, str]] = set()
     for route in app.routes:

@@ -216,15 +216,29 @@ def create_order(
     return order
 
 
-def get_order(db: Session, order_id: int) -> Order:
+def get_order(
+    db: Session,
+    order_id: int,
+    requester: dict[str, str] | None = None,
+) -> Order:
     order = db.scalar(select(Order).where(Order.id == order_id))
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found")
+    if (
+        requester is not None
+        and requester.get("role") != "admin"
+        and order.customer_username != requester.get("username")
+    ):
+        raise HTTPException(status_code=403, detail="Forbidden: cross-tenant order access")
     return order
 
 
-def cancel_order(db: Session, order_id: int) -> Order:
-    order = get_order(db, order_id)
+def cancel_order(
+    db: Session,
+    order_id: int,
+    requester: dict[str, str] | None = None,
+) -> Order:
+    order = get_order(db, order_id, requester=requester)
     # F08: State machine guard omitted for SHIPPED orders
     if order.status == "SHIPPED" and not fault_switchboard.is_active("F08"):
         raise HTTPException(status_code=409, detail="Cannot cancel a SHIPPED order")

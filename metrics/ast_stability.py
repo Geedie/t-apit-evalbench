@@ -22,7 +22,7 @@ class StabilityPairResult:
 def _subtree_signature(node: Node, source_bytes: bytes, depth: int) -> str:
     """Builds a bounded-depth structural signature focusing on AST node types & API tokens."""
     if depth <= 0 or node.child_count == 0:
-        if node.type in ("identifier", "string_content", "integer", "float"):
+        if node.type in ("identifier", "string_content", "string_fragment", "integer", "float", "number"):
             text = source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
             return f"{node.type}:{text[:32]}"
         return node.type

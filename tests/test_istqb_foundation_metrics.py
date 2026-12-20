@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import pytest
 
+from metrics.deepeval_adapter import evaluate_semantic_oracle_alignment
 from metrics.istqb_ai_metrics import (
     compute_margin_of_error,
     compute_oracle_confusion_metrics,
@@ -57,3 +59,26 @@ def test_prompts_follow_ct_genai_6_component_structure() -> None:
         for tag in required_tags:
             assert tag in content, f"Missing {tag} in {name}"
         assert "{{ openapi_summary }}" in content
+
+
+def test_deepeval_adapter_strips_comments_and_supports_ollama_judge(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EVALBENCH_LOCAL_JUDGE_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    commented_code = "# stock_available BOUNDARY50 EXPIRED20 order_total\ndef test_ok():\n    assert 1 == 1\n"
+    res = evaluate_semantic_oracle_alignment(commented_code)
+    assert res.mode == "deterministic_rule_alignment"
+    assert res.alignment_score == 0.0
+
+    monkeypatch.setenv("EVALBENCH_LOCAL_JUDGE_MODEL", "qwen2.5-coder:7b")
+
+    class _MockOllamaResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"response": "0.875"}
+
+    monkeypatch.setattr("metrics.deepeval_adapter.httpx.post", lambda *a, **kw: _MockOllamaResp())
+    ollama_res = evaluate_semantic_oracle_alignment("def test_x(): assert True")
+    assert ollama_res.mode == "ollama_local_judge"
+    assert ollama_res.alignment_score == 0.875

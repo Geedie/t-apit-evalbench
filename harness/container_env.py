@@ -26,20 +26,36 @@ def isolated_db_environment() -> Iterator[DBEnvironmentInfo]:
     if mode == "testcontainers":
         try:
             from testcontainers.postgres import PostgresContainer  # type: ignore
-            from testcontainers.redis import RedisContainer  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
                 "EVALBENCH_DB_MODE=testcontainers requires `pip install -e .[docker]`"
             ) from exc
 
-        with PostgresContainer("postgres:16-alpine") as pg, RedisContainer("redis:7-alpine") as rd:
+        prev_url = get_database_url()
+        enable_redis = os.getenv("EVALBENCH_ENABLE_REDIS", "").strip().lower() == "true"
+        with PostgresContainer("postgres:16-alpine") as pg:
             url = pg.get_connection_url().replace("psycopg2", "psycopg")
-            redis_host = rd.get_container_host_ip()
-            redis_port = rd.get_exposed_port(6379)
-            redis_url = f"redis://{redis_host}:{redis_port}/0"
+            redis_url: str | None = None
+            if enable_redis:
+                from testcontainers.redis import RedisContainer  # type: ignore
+
+                with RedisContainer("redis:7-alpine") as rd:
+                    redis_host = rd.get_container_host_ip()
+                    redis_port = rd.get_exposed_port(6379)
+                    redis_url = f"redis://{redis_host}:{redis_port}/0"
+                    configure_engine(url)
+                    reset_and_seed_db()
+                    try:
+                        yield DBEnvironmentInfo(mode="testcontainers", database_url=url, redis_url=redis_url)
+                    finally:
+                        configure_engine(prev_url)
+                return
             configure_engine(url)
             reset_and_seed_db()
-            yield DBEnvironmentInfo(mode="testcontainers", database_url=url, redis_url=redis_url)
+            try:
+                yield DBEnvironmentInfo(mode="testcontainers", database_url=url, redis_url=None)
+            finally:
+                configure_engine(prev_url)
         return
 
     prev_url = get_database_url()

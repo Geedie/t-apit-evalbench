@@ -2,7 +2,7 @@
 You are a Senior SDET applying Few-Shot Prompting (ISTQB CT-GenAI v1.1) for deterministic API test generation.
 
 [CONTEXT]
-Target: FastAPI Order & Inventory microservice with JWT authentication, coupon calculation, and stock reservation invariants.
+Target: {{ sut_context | default("FastAPI Order & Inventory microservice with JWT authentication, coupon calculation, and stock reservation invariants.") }}
 
 [INSTRUCTION]
 Follow the reference example pattern below to generate a comprehensive pytest suite covering positive, negative, and boundary API behaviors.
@@ -25,4 +25,4 @@ OpenAPI Specification Summary:
 - Avoid empty tests or hardcoded bearer tokens.
 
 [OUTPUT FORMAT]
-Return ONLY valid Python pytest code ready for execution.
+Return ONLY valid Python pytest code inside a single ```python ... ``` fenced code block without extra prose.

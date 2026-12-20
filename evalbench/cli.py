@@ -10,8 +10,9 @@ from itertools import combinations
 from pathlib import Path
 
 from evalbench.py_suite_auditor import audit_python_suite
+from evalbench.reporting import write_benchmark_reports
 from evalbench.ts_playwright_certifier import certify_playwright_suite
-from generators.runner import generate_and_extract
+from generators.runner import ExtractedSuite, generate_and_extract
 from harness.pytest_executor import execute_suite_against_benchmark
 from harness.schemathesis_baseline import run_schemathesis_baseline
 from metrics.ast_stability import evaluate_generation_stability
@@ -37,15 +38,36 @@ from stats.hypothesis_tests import (
     run_kruskal_wallis,
 )
 from stats.visualizer import generate_charts
-from sut.app.fault_flags import ALL_FAULT_IDS
 from sut.app.main import create_app
+from sut.registry import get_sut_target
 
 
-def _build_openapi_summary() -> str:
-    app = create_app()
-    spec = app.openapi()
-    paths = list(spec.get("paths", {}).keys())
-    return f"Title: {spec.get('info', {}).get('title')} | Endpoints: {', '.join(paths)}"
+def _build_openapi_summary(app=None) -> str:
+    target_app = app or create_app()
+    spec = target_app.openapi()
+    schemas = spec.get("components", {}).get("schemas", {})
+    lines = [f"Title: {spec.get('info', {}).get('title', 'API')}"]
+    for path, methods in spec.get("paths", {}).items():
+        if not isinstance(methods, dict):
+            continue
+        for method, op in methods.items():
+            if method.lower() not in {"get", "post", "put", "patch", "delete"} or not isinstance(op, dict):
+                continue
+            statuses = ",".join(sorted(str(k) for k in op.get("responses", {}).keys()))
+            req_fields = ""
+            content = op.get("requestBody", {}).get("content", {}).get("application/json", {})
+            schema = content.get("schema", {})
+            ref = schema.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+                schema = schemas.get(ref.rsplit("/", 1)[-1], {})
+            props = schema.get("properties", {})
+            if isinstance(props, dict) and props:
+                req_fields = " | body={" + ", ".join(
+                    f"{k}:{v.get('type', 'any') if isinstance(v, dict) else 'any'}"
+                    for k, v in props.items()
+                ) + "}"
+            lines.append(f"- {method.upper()} {path}{req_fields} -> [{statuses}]")
+    return "\n".join(lines)
 
 
 def _compute_oer(codes: list[str]) -> float:
@@ -79,6 +101,10 @@ def run_benchmark(
     strategies: list[str] | None = None,
     temperature: float = 0.0,
     nfr_repetitions: int | None = None,
+    sut_name: str = "order_inventory",
+    timeout_seconds: int = 60,
+    save_suites_dir: Path | None = None,
+    replay_from_dir: Path | None = None,
 ) -> int:
     if runs < 1:
         raise ValueError("runs must be >= 1")
@@ -88,6 +114,8 @@ def run_benchmark(
     if invalid_strats:
         raise ValueError(f"Unsupported strategies: {invalid_strats}")
 
+    sut_target = get_sut_target(sut_name)
+    fault_ids = sut_target.fault_ids
     resolved_executor = (
         executor_mode
         if executor_mode is not None
@@ -96,7 +124,7 @@ def run_benchmark(
     resolved_nfr_reps = max(1, nfr_repetitions if nfr_repetitions is not None else runs)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    openapi_summary = _build_openapi_summary()
+    openapi_summary = _build_openapi_summary(sut_target.create_app_fn(None))
 
     model_ids = models if models else _default_models_for_provider(provider)
     strategies = selected_strategies
@@ -106,11 +134,16 @@ def run_benchmark(
     strategy_oes_groups: dict[str, list[float]] = {s: [] for s in strategies}
 
     # 1. Human Baseline evaluation
-    human_path = Path(__file__).resolve().parents[1] / "sut" / "tests" / "test_human_baseline.py"
+    human_path = sut_target.baseline_test_path
     human_code = human_path.read_text(encoding="utf-8")
     human_scan = scan_test_suite(human_code)
     human_exec = execute_suite_against_benchmark(
-        human_code, repetitions=runs, fault_ids=ALL_FAULT_IDS, executor_mode="inprocess"
+        human_code,
+        repetitions=runs,
+        fault_ids=fault_ids,
+        executor_mode=resolved_executor,
+        sut_name=sut_name,
+        timeout_seconds=timeout_seconds,
     )
     human_trivial = (
         human_scan.empty_tests + human_scan.tautological_oracles + human_scan.status_only_tests
@@ -118,7 +151,7 @@ def run_benchmark(
     human_oes = compute_oes(
         passed_clean_s0=human_exec.passed_clean_s0,
         killed_fault_ids=human_exec.killed_fault_ids,
-        total_faults=len(ALL_FAULT_IDS),
+        total_faults=len(fault_ids),
         trivial_oracle_ratio=human_trivial / max(1, human_scan.total_tests),
     )
     human_unit = TAPITUnitInput(
@@ -167,15 +200,17 @@ def run_benchmark(
             "sub_50_failure_rate": 0.0,
             "bootstrap_ci_95": [human_oes.oes, human_oes.oes],
             "trusted_tests_per_1k_tokens": 0.0,
-            "oracle_alignment": evaluate_semantic_oracle_alignment(human_code).alignment_score,
+            "oracle_alignment": evaluate_semantic_oracle_alignment(
+                human_code, spec_rules=list(sut_target.domain_rule_tokens)
+            ).alignment_score,
             "moe_95_cl": 0.0,
             "energy_wh": 0.0,
             "co2_grams": 0.0,
             "oracle_confusion_metrics": compute_oracle_confusion_metrics(
                 tp=human_oes.killed_faults,
-                fp=0 if human_exec.passed_clean_s0 else max(1, round((1.0 - human_exec.raw_pass_rate_s0) * human_scan.total_tests)),
-                fn=max(0, len(ALL_FAULT_IDS) - human_oes.killed_faults),
-                tn=human_scan.total_tests if human_exec.passed_clean_s0 else max(0, human_scan.total_tests - max(1, round((1.0 - human_exec.raw_pass_rate_s0) * human_scan.total_tests))),
+                fp=0 if human_exec.passed_clean_s0 else 1,
+                fn=max(0, len(fault_ids) - human_oes.killed_faults),
+                tn=1 if human_exec.passed_clean_s0 else 0,
             ),
         },
         "static_scan": {
@@ -193,17 +228,42 @@ def run_benchmark(
     for model_id in model_ids:
         for strategy in strategies:
             unit_id = f"{model_id}::{strategy}"
-            extracted_runs = [
-                generate_and_extract(
-                    provider=provider,
-                    model_id=model_id,
-                    strategy=strategy,
-                    openapi_summary=openapi_summary,
-                    run_index=i,
-                    temperature=temperature,
-                )
-                for i in range(runs)
-            ]
+            extracted_runs: list[ExtractedSuite] = []
+            safe_model = model_id.replace(":", "_").replace("/", "_")
+            for i in range(runs):
+                if replay_from_dir is not None:
+                    snap_path = replay_from_dir / safe_model / strategy / f"run_{i}.py"
+                    if not snap_path.exists():
+                        raise FileNotFoundError(f"Replay snapshot not found: {snap_path}")
+                    snap_code = snap_path.read_text(encoding="utf-8")
+                    try:
+                        compile(snap_code, str(snap_path), "exec")
+                        snap_csr = 1.0 if snap_code.strip() else 0.0
+                    except SyntaxError:
+                        snap_csr = 0.0
+                    ext = ExtractedSuite(
+                        raw_text=snap_code,
+                        extracted_code=snap_code,
+                        msr=1.0,
+                        csr=snap_csr,
+                        total_tokens=0,
+                        estimated_cost_usd=0.0,
+                    )
+                else:
+                    ext = generate_and_extract(
+                        provider=provider,
+                        model_id=model_id,
+                        strategy=strategy,
+                        openapi_summary=openapi_summary,
+                        run_index=i,
+                        temperature=temperature,
+                        sut_name=sut_name,
+                    )
+                if save_suites_dir is not None:
+                    dest = save_suites_dir / safe_model / strategy / f"run_{i}.py"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(ext.extracted_code, encoding="utf-8")
+                extracted_runs.append(ext)
             codes = [r.extracted_code for r in extracted_runs]
             mean_sce, mean_s_jsd = evaluate_generation_stability(codes, depth=3)
             oer = _compute_oer(codes)
@@ -216,14 +276,16 @@ def run_benchmark(
                 exec_i = execute_suite_against_benchmark(
                     code,
                     repetitions=resolved_nfr_reps,
-                    fault_ids=ALL_FAULT_IDS,
+                    fault_ids=fault_ids,
                     executor_mode=resolved_executor,
+                    sut_name=sut_name,
+                    timeout_seconds=timeout_seconds,
                 )
                 trivial_i = scan_i.empty_tests + scan_i.tautological_oracles + scan_i.status_only_tests
                 oes_i = compute_oes(
                     passed_clean_s0=exec_i.passed_clean_s0,
                     killed_fault_ids=exec_i.killed_fault_ids,
-                    total_faults=len(ALL_FAULT_IDS),
+                    total_faults=len(fault_ids),
                     trivial_oracle_ratio=trivial_i / max(1, scan_i.total_tests),
                 )
                 per_run_oes.append(oes_i.oes)
@@ -241,7 +303,7 @@ def run_benchmark(
             mean_hy = statistics.fmean(s.hygiene_score for s in per_run_scans)
 
             d_ev = round(mean_raw_pass * mean_csr, 4)
-            d_st = round(0.4 * mean_s_jsd + 0.6 * mean_nfr, 4)
+            d_st = round(0.4 * (mean_s_jsd * mean_csr) + 0.6 * mean_nfr, 4)
             d_so = round(mean_oes, 4)
             d_sc = round(mean_d_sc, 4)
             d_hy = round(mean_hy, 4)
@@ -258,22 +320,19 @@ def run_benchmark(
                 statistics.fmean(len(e.killed_fault_ids) for e in per_run_exec), 2
             )
             mean_oracle_align = round(
-                statistics.fmean(evaluate_semantic_oracle_alignment(c).alignment_score for c in codes),
+                statistics.fmean(
+                    evaluate_semantic_oracle_alignment(
+                        c, spec_rules=list(sut_target.domain_rule_tokens)
+                    ).alignment_score
+                    for c in codes
+                ),
                 4,
             )
 
             agg_tp = sum(len(e.killed_fault_ids) for e in per_run_exec)
-            agg_fp = sum(
-                0 if e.passed_clean_s0 else max(1, round((1.0 - e.raw_pass_rate_s0) * s.total_tests))
-                for e, s in zip(per_run_exec, per_run_scans)
-            )
-            agg_fn = sum(max(0, len(ALL_FAULT_IDS) - len(e.killed_fault_ids)) for e in per_run_exec)
-            agg_tn = sum(
-                s.total_tests
-                if e.passed_clean_s0
-                else max(0, s.total_tests - max(1, round((1.0 - e.raw_pass_rate_s0) * s.total_tests)))
-                for e, s in zip(per_run_exec, per_run_scans)
-            )
+            agg_fp = sum(0 if e.passed_clean_s0 else 1 for e in per_run_exec)
+            agg_fn = sum(max(0, len(fault_ids) - len(e.killed_fault_ids)) for e in per_run_exec)
+            agg_tn = sum(1 if e.passed_clean_s0 else 0 for e in per_run_exec)
 
             unit = TAPITUnitInput(
                 unit_id=unit_id,
@@ -371,10 +430,14 @@ def run_benchmark(
     for uid, ent_val in ent_scores.items():
         unit_details[uid]["metrics"]["t_apit_ent"] = ent_val
 
-    # Full 12/12 Schemathesis Baseline
     schemathesis_rep = run_schemathesis_baseline(
-        max_examples_per_op=2, fault_ids=ALL_FAULT_IDS
+        max_examples_per_op=2, fault_ids=fault_ids, sut_name=sut_name
     )
+    if sut_name == "order_inventory":
+        mr_check = run_metamorphic_relations_check()
+    else:
+        mr_check = {"passed": True, "skipped": True, "passed_count": 0, "total_count": 0}
+
     kw_stat, kw_p = (
         run_kruskal_wallis([strategy_oes_groups[s] for s in strategies])
         if len(strategies) >= 2
@@ -398,7 +461,6 @@ def run_benchmark(
         (v for k, v in unit_details.items() if k != "human_baseline"),
         key=lambda item: item["metrics"]["t_apit_abs"],
     )
-    mr_check = run_metamorphic_relations_check()
     total_energy_wh = round(
         sum(v["metrics"].get("energy_wh", 0.0) for k, v in unit_details.items() if k != "human_baseline"),
         4,
@@ -409,6 +471,7 @@ def run_benchmark(
     )
     summary_payload = {
         "schema_version": "1.0.0",
+        "sut_target": sut_name,
         "deepeval_status": check_deepeval_available().detail,
         "best_configuration": ai_best,
         "istqb_foundation": {
@@ -435,60 +498,31 @@ def run_benchmark(
     }
     cohort_payload = {
         "schema_version": "1.0.0",
+        "sut_target": sut_name,
         "entropy_weights": ent_weights,
         "units": sorted_units,
     }
 
-    (output_dir / "eval_summary.json").write_text(
-        json.dumps(summary_payload, indent=2), encoding="utf-8"
+    write_benchmark_reports(
+        output_dir,
+        summary_payload=summary_payload,
+        cohort_payload=cohort_payload,
+        sorted_units=sorted_units,
+        schemathesis_rep=schemathesis_rep,
+        kw_stat=kw_stat,
+        kw_p=kw_p,
+        fr_stat=fr_stat,
+        fr_p=fr_p,
+        tau=tau,
+        tau_p=tau_p,
+        ent_weights=ent_weights,
+        ai_best=ai_best,
+        mr_check=mr_check,
+        total_energy_wh=total_energy_wh,
+        total_co2_grams=total_co2_grams,
+        runs=runs,
+        chart_files=chart_files,
     )
-    (output_dir / "cohort_comparison.json").write_text(
-        json.dumps(cohort_payload, indent=2), encoding="utf-8"
-    )
-
-    md_lines = [
-        "# T-APIT EvalBench — Benchmark Results Report",
-        "",
-        "## 1. Cohort Comparison (Human Baseline vs. LLM/SLM Strategies)",
-        "",
-        "| Unit | `T-APIT_abs` | `T-APIT_ent` | `OES` (Mean) | `P25` Tail | `OER` | `SCE` | `OC` / `LC` | `TTKT` | Quality Gate |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for u in sorted_units:
-        m = u["metrics"]
-        c = u["coverage"]
-        g = "PASS" if u["quality_gate"]["passed"] else "FAIL"
-        md_lines.append(
-            f"| `{u['unit_id']}` | {m['t_apit_abs']:.4f} | {m['t_apit_ent']:.4f} | "
-            f"{m['oes']:.4f} | {m['tail_risk_p25']:.4f} | {m['oer']:.4f} | {m['sce_mean']:.4f} | "
-            f"{c['operation_coverage']:.2f}/{c['line_coverage']:.2f} | "
-            f"{m['trusted_tests_per_1k_tokens']:.2f} | **{g}** |"
-        )
-
-    md_lines.extend(
-        [
-            "",
-            "## 2. Schemathesis OpenAPI Baseline (Full 12/12 Faults)",
-            f"- Schema checks on $S_0$: `{schemathesis_rep.schema_checks_s0}`",
-            f"- Semantic `200/201` faults caught by schema fuzzing: `{schemathesis_rep.semantic_faults_caught_by_schema}/{schemathesis_rep.semantic_faults_tested}`",
-            "",
-            "## 3. Non-Parametric Statistical Analysis",
-            f"- Kruskal–Wallis (OES by strategy): `H = {kw_stat}`, `p = {kw_p}`",
-            f"- Friedman (OES paired by strategy): `chi2 = {fr_stat}`, `p = {fr_p}`",
-            f"- Kendall's $\\tau$ (Coverage vs. `T-APIT_abs`): `tau = {tau}`, `p = {tau_p}`",
-            f"- Shannon Entropy Weights: `{json.dumps(ent_weights)}`",
-            "",
-            "## 4. ISTQB® CT-AI v2.0 & CT-GenAI v1.1 Foundation Metrics",
-            f"- Best AI Oracle Confusion Matrix (`{ai_best['unit_id']}`): `Precision={ai_best['metrics']['oracle_confusion_metrics']['precision']}`, `Recall={ai_best['metrics']['oracle_confusion_metrics']['recall']}`, `F1={ai_best['metrics']['oracle_confusion_metrics']['f1_score']}`",
-            f"- Margin of Error (95% CL, $k={runs}$): `±{ai_best['metrics']['moe_95_cl']}`",
-            f"- Metamorphic Testing (`Order` & `Inventory` SUT): `{mr_check['passed_count']}/{mr_check['total_count']}` relations passed (`passed={mr_check['passed']}`)",
-            f"- Estimated Benchmark Energy & Carbon Footprint: `{total_energy_wh} Wh` / `{total_co2_grams} gCO2`",
-            "",
-            "## 5. Generated Figures",
-            *[f"- [`charts/{name}`](./charts/{name})" for name in chart_files],
-        ]
-    )
-    (output_dir / "benchmark_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     if enforce_gate and (not ai_best["quality_gate"]["passed"] or not mr_check["passed"]):
         return 1
@@ -513,17 +547,26 @@ def main() -> None:
     run_p.add_argument("--strategies", nargs="+", default=None)
     run_p.add_argument("--temperature", type=float, default=0.0)
     run_p.add_argument("--nfr-repetitions", type=int, default=None)
+    run_p.add_argument(
+        "--sut", default="order_inventory", choices=["order_inventory", "petclinic"]
+    )
+    run_p.add_argument("--timeout", type=int, default=60)
+    run_p.add_argument("--save-suites", type=Path, default=None)
+    run_p.add_argument("--replay-from", type=Path, default=None)
 
     cert_p = sub.add_parser("certify-playwright", help="Certify TypeScript Playwright suite")
     cert_p.add_argument("--suite-dir", type=Path, required=True)
     cert_p.add_argument("--gates-summary", type=Path, default=None)
     cert_p.add_argument("--invariants-config", type=Path, default=None)
     cert_p.add_argument("--output", type=Path, default=Path("reports"))
+    cert_p.add_argument("--sarif", action="store_true")
 
     audit_p = sub.add_parser("audit-python", help="Audit an external Python pytest API suite")
     audit_p.add_argument("--suite-dir", type=Path, required=True)
     audit_p.add_argument("--output", type=Path, default=Path("reports"))
     audit_p.add_argument("--enforce-gate", action="store_true")
+    audit_p.add_argument("--sarif", action="store_true")
+    audit_p.add_argument("--execute", action="store_true")
 
     args = parser.parse_args()
     if args.command == "run":
@@ -538,6 +581,10 @@ def main() -> None:
                 strategies=args.strategies,
                 temperature=args.temperature,
                 nfr_repetitions=args.nfr_repetitions,
+                sut_name=args.sut,
+                timeout_seconds=args.timeout,
+                save_suites_dir=args.save_suites,
+                replay_from_dir=args.replay_from,
             )
         )
     if args.command == "certify-playwright":
@@ -547,6 +594,7 @@ def main() -> None:
                 args.output,
                 gates_summary_path=args.gates_summary,
                 invariants_config_path=args.invariants_config,
+                emit_sarif=args.sarif,
             )
         )
     if args.command == "audit-python":
@@ -555,6 +603,8 @@ def main() -> None:
                 args.suite_dir,
                 args.output,
                 enforce_gate=args.enforce_gate,
+                emit_sarif=args.sarif,
+                execute=args.execute,
             )
         )
 

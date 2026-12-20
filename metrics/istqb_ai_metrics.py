@@ -43,9 +43,9 @@ def compute_oracle_confusion_metrics(
 
 def compute_margin_of_error(
     values: list[float],
-    confidence_z: float = 1.96,
+    confidence_z: float | None = None,
 ) -> dict[str, float | int]:
-    """Compute ISTQB CT-AI v2.0 (Ch. 5, pp. 57-58) Margin of Error at 95% CL."""
+    """Compute ISTQB CT-AI v2.0 (Ch. 5, pp. 57-58) Margin of Error at 95% CL (Student's t)."""
     n = len(values)
     if n == 0:
         return {"n": 0, "mean": 0.0, "std_dev": 0.0, "moe_95_cl": 0.0, "ci_low": 0.0, "ci_high": 0.0}
@@ -61,7 +61,13 @@ def compute_margin_of_error(
         }
     variance = sum((x - mean) ** 2 for x in values) / (n - 1)
     std_dev = math.sqrt(variance)
-    moe = confidence_z * (std_dev / math.sqrt(n))
+    if confidence_z is None:
+        from scipy import stats as scipy_stats
+
+        crit = float(scipy_stats.t.ppf(0.975, df=n - 1))
+    else:
+        crit = confidence_z
+    moe = crit * (std_dev / math.sqrt(n))
     return {
         "n": n,
         "mean": round(mean, 4),

@@ -23,7 +23,21 @@ class ExtractedSuite:
     estimated_cost_usd: float
 
 
-def render_prompt(strategy: str, openapi_summary: str) -> str:
+def _sut_prompt_context(sut_name: str) -> str:
+    if sut_name == "petclinic":
+        return (
+            "FastAPI PetClinic microservice (owners, pets with unique microchip & non-negative age_years, "
+            "and visits validated against pet birth_date; faults PC01-PC04). "
+            "Note: `client` fixture is pre-configured."
+        )
+    return (
+        "FastAPI Order & Inventory microservice (JWT /auth/token, products, coupons, 10% tax, "
+        "$15 shipping, BOLA tenant isolation, idempotency; faults F01-F12). "
+        "Note: `client` and `auth_headers` fixtures are pre-configured."
+    )
+
+
+def render_prompt(strategy: str, openapi_summary: str, sut_name: str = "order_inventory") -> str:
     template_map = {
         "zero_shot": "zero_shot.j2",
         "few_shot": "few_shot.j2",
@@ -32,7 +46,11 @@ def render_prompt(strategy: str, openapi_summary: str) -> str:
     }
     env = Environment(loader=FileSystemLoader(str(_PROMPTS_DIR)), autoescape=False)
     tmpl = env.get_template(template_map[strategy])
-    return tmpl.render(openapi_summary=openapi_summary)
+    return tmpl.render(
+        openapi_summary=openapi_summary,
+        sut_name=sut_name,
+        sut_context=_sut_prompt_context(sut_name),
+    )
 
 
 def generate_and_extract(
@@ -43,8 +61,9 @@ def generate_and_extract(
     openapi_summary: str,
     run_index: int = 0,
     temperature: float = 0.0,
+    sut_name: str = "order_inventory",
 ) -> ExtractedSuite:
-    prompt = render_prompt(strategy, openapi_summary)
+    prompt = render_prompt(strategy, openapi_summary, sut_name=sut_name)
     resp = generate_test_suite(
         provider=provider,
         model_id=model_id,
@@ -52,10 +71,11 @@ def generate_and_extract(
         prompt=prompt,
         run_index=run_index,
         temperature=temperature,
+        sut_name=sut_name,
     )
-    match = _CODE_BLOCK_RE.search(resp.raw_text)
-    msr = 1.0 if match else 0.0
-    code = match.group(1).strip() if match else resp.raw_text.strip()
+    blocks = [b.strip() for b in _CODE_BLOCK_RE.findall(resp.raw_text) if b.strip()]
+    msr = 1.0 if blocks else 0.0
+    code = "\n\n".join(blocks) if blocks else resp.raw_text.strip()
     try:
         compile(code, "<extracted>", "exec")
         csr = 1.0 if code else 0.0

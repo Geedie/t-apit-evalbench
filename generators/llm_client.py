@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+import random
 import time
 from dataclasses import dataclass
 import httpx
+
+logger = logging.getLogger(__name__)
+_WARNED_UNKNOWN_MODELS: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -41,24 +47,55 @@ def _post_with_retry(
 ) -> httpx.Response:
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
+        retry_after_sec: float | None = None
         try:
             resp = httpx.post(url, headers=headers, json=json_body, timeout=timeout)
             if resp.status_code not in _RETRYABLE_STATUS_CODES:
                 resp.raise_for_status()
                 return resp
+            raw_ra = resp.headers.get("Retry-After")
+            if raw_ra:
+                try:
+                    retry_after_sec = min(30.0, max(0.1, float(raw_ra)))
+                except ValueError:
+                    retry_after_sec = None
             last_exc = httpx.HTTPStatusError(
                 f"HTTP {resp.status_code} from {url}", request=resp.request, response=resp
             )
         except httpx.TransportError as exc:
             last_exc = exc
         if attempt < max_attempts - 1:
-            time.sleep(0.5 * (2**attempt))
+            delay = retry_after_sec if retry_after_sec is not None else (0.5 * (2**attempt) + random.uniform(0.0, 0.25))
+            time.sleep(delay)
     assert last_exc is not None
     raise last_exc
 
 
+def _load_pricing_table() -> dict[str, tuple[float, float]]:
+    table = dict(MODEL_PRICING_PER_1M_TOKENS)
+    override_raw = os.getenv("EVALBENCH_PRICING_JSON", "").strip()
+    if override_raw:
+        try:
+            parsed = json.loads(override_raw)
+            if isinstance(parsed, dict):
+                for model_name, pair in parsed.items():
+                    if isinstance(pair, list) and len(pair) == 2:
+                        table[str(model_name)] = (float(pair[0]), float(pair[1]))
+        except Exception as exc:
+            logger.warning("Failed to parse EVALBENCH_PRICING_JSON: %s", exc)
+    return table
+
+
 def estimate_cost_usd(model_id: str, prompt_tokens: int, completion_tokens: int) -> float:
-    in_price, out_price = MODEL_PRICING_PER_1M_TOKENS.get(model_id, (0.0, 0.0))
+    table = _load_pricing_table()
+    if model_id not in table:
+        if model_id not in _WARNED_UNKNOWN_MODELS and not any(
+            k in model_id.lower() for k in ("slm", "qwen", "llama", "deepseek", "ollama", "replay")
+        ):
+            _WARNED_UNKNOWN_MODELS.add(model_id)
+            logger.warning("Unknown model pricing for '%s'; assuming $0.00", model_id)
+        return 0.0
+    in_price, out_price = table[model_id]
     cost = (prompt_tokens / 1_000_000.0) * in_price + (
         completion_tokens / 1_000_000.0
     ) * out_price
@@ -230,6 +267,85 @@ def _replay_suite(model_id: str, strategy: str, run_index: int) -> GenerationRes
     )
 
 
+def _replay_petclinic_suite(model_id: str, strategy: str, run_index: int) -> GenerationResponse:
+    header = """from __future__ import annotations
+import pytest
+from fastapi.testclient import TestClient
+from sut.external_petclinic.app import create_petclinic_app
+
+@pytest.fixture()
+def client() -> TestClient:
+    return TestClient(create_petclinic_app())
+"""
+    if strategy == "zero_shot":
+        body = """
+def test_petclinic_status_only(client: TestClient) -> None:
+    res = client.post("/api/owners", json={"name": "Alice", "city": "HCMC"})
+    assert res.status_code == 201
+"""
+    elif strategy in ("few_shot", "chain_of_code"):
+        body = """
+def test_petclinic_partial(client: TestClient) -> None:
+    owner = client.post("/api/owners", json={"name": "Alice", "city": "HCMC"}).json()
+    neg = client.post(
+        "/api/pets",
+        json={"owner_id": owner["id"], "name": "Milo", "microchip": "MC-1", "birth_date": "2024-01-10", "age_years": -1},
+    )
+    assert neg.status_code == 422
+    ok = client.post(
+        "/api/pets",
+        json={"owner_id": owner["id"], "name": "Milo", "microchip": "MC-1", "birth_date": "2024-01-10", "age_years": 2},
+    )
+    assert ok.status_code == 201
+    dup = client.post(
+        "/api/pets",
+        json={"owner_id": owner["id"], "name": "Luna", "microchip": "MC-1", "birth_date": "2024-01-10", "age_years": 1},
+    )
+    assert dup.status_code == 409
+"""
+    else:
+        body = """
+def test_petclinic_full_semantic(client: TestClient) -> None:
+    owner = client.post("/api/owners", json={"name": "Alice", "city": "HCMC"}).json()
+    neg = client.post(
+        "/api/pets",
+        json={"owner_id": owner["id"], "name": "Milo", "microchip": "MC-1", "birth_date": "2024-01-10", "age_years": -1},
+    )
+    assert neg.status_code == 422
+    pet = client.post(
+        "/api/pets",
+        json={"owner_id": owner["id"], "name": "Milo", "microchip": "MC-1", "birth_date": "2024-01-10", "age_years": 2},
+    ).json()
+    dup = client.post(
+        "/api/pets",
+        json={"owner_id": owner["id"], "name": "Luna", "microchip": "MC-1", "birth_date": "2024-01-10", "age_years": 1},
+    )
+    assert dup.status_code == 409
+    early = client.post(
+        "/api/visits",
+        json={"pet_id": pet["id"], "visit_date": "2023-12-01", "description": "Early"},
+    )
+    assert early.status_code == 400
+    created = client.post(
+        "/api/visits",
+        json={"pet_id": pet["id"], "visit_date": "2024-06-01", "description": "Checkup"},
+    )
+    assert created.status_code == 201
+    visits = client.get(f"/api/pets/{pet['id']}/visits")
+    assert visits.status_code == 200
+    assert len(visits.json()) == 1
+"""
+    code = f"{header}\n{body.strip()}\n"
+    p_tok = 400 + run_index * 5
+    c_tok = max(120, len(code) // 4)
+    return GenerationResponse(
+        raw_text=f"```python\n{code}\n```",
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        estimated_cost_usd=estimate_cost_usd(model_id, p_tok, c_tok),
+    )
+
+
 def generate_test_suite(
     *,
     provider: str,
@@ -238,13 +354,17 @@ def generate_test_suite(
     prompt: str,
     run_index: int = 0,
     temperature: float = 0.0,
+    sut_name: str = "order_inventory",
 ) -> GenerationResponse:
     """Generates a candidate pytest suite via replay, Ollama, Gemini, or OpenAI."""
     if provider == "replay":
+        if sut_name == "petclinic":
+            return _replay_petclinic_suite(model_id, strategy, run_index)
         return _replay_suite(model_id, strategy, run_index)
 
     if provider == "ollama":
-        base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+        ollama_timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180.0"))
         resp = _post_with_retry(
             f"{base_url}/api/generate",
             json_body={
@@ -253,8 +373,13 @@ def generate_test_suite(
                 "stream": False,
                 "options": {"temperature": temperature},
             },
+            timeout=ollama_timeout,
         )
         data = resp.json()
+        if data.get("error"):
+            raise RuntimeError(f"Ollama returned error for '{model_id}': {data['error']}")
+        if data.get("done_reason") == "length":
+            logger.warning("Ollama response for '%s' was truncated (done_reason=length)", model_id)
         p_tok = int(data.get("prompt_eval_count", 0))
         c_tok = int(data.get("eval_count", 0))
         return GenerationResponse(

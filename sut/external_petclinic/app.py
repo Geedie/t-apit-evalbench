@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from datetime import date
+import os
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+
+from sut.app.coverage_middleware import CoverageTrackingMiddleware, EndpointCoverageTracker
 
 
 class OwnerCreate(BaseModel):
@@ -27,7 +30,18 @@ class VisitCreate(BaseModel):
 
 
 def create_petclinic_app(*, active_fault: str | None = None) -> FastAPI:
+    resolved_fault = active_fault if active_fault is not None else os.getenv("EVALBENCH_ACTIVE_FAULT")
     app = FastAPI(title="PetClinic External-Validity API", version="1.0.0")
+    tracker = EndpointCoverageTracker(
+        target_operations={
+            ("POST", "/api/owners"),
+            ("POST", "/api/pets"),
+            ("POST", "/api/visits"),
+            ("GET", "/api/pets/{pet_id}/visits"),
+        }
+    )
+    app.state.coverage_tracker = tracker
+    app.add_middleware(CoverageTrackingMiddleware, tracker=tracker)
     owners: dict[int, dict] = {}
     pets: dict[int, dict] = {}
     visits: dict[int, list[dict]] = {}
@@ -45,10 +59,10 @@ def create_petclinic_app(*, active_fault: str | None = None) -> FastAPI:
         if payload.owner_id not in owners:
             raise HTTPException(status_code=404, detail="Owner not found")
         # PC01: Boundary fault allowing negative pet age
-        if payload.age_years < 0 and active_fault != "PC01":
+        if payload.age_years < 0 and resolved_fault != "PC01":
             raise HTTPException(status_code=422, detail="age_years must be >= 0")
         # PC02: Uniqueness fault allowing duplicate microchip
-        if active_fault != "PC02" and any(p["microchip"] == payload.microchip for p in pets.values()):
+        if resolved_fault != "PC02" and any(p["microchip"] == payload.microchip for p in pets.values()):
             raise HTTPException(status_code=409, detail="Duplicate microchip")
         seq["pet"] += 1
         rec = {
@@ -69,7 +83,7 @@ def create_petclinic_app(*, active_fault: str | None = None) -> FastAPI:
         if pet is None:
             raise HTTPException(status_code=404, detail="Pet not found")
         # PC03: Temporal order fault allowing visit_date < birth_date
-        if active_fault != "PC03" and payload.visit_date < date.fromisoformat(pet["birth_date"]):
+        if resolved_fault != "PC03" and payload.visit_date < date.fromisoformat(pet["birth_date"]):
             raise HTTPException(status_code=400, detail="visit_date cannot precede birth_date")
         rec = {
             "pet_id": payload.pet_id,
@@ -77,7 +91,7 @@ def create_petclinic_app(*, active_fault: str | None = None) -> FastAPI:
             "description": payload.description,
         }
         # PC04: DB side-effect omitted (returns 201 without persisting visit)
-        if active_fault != "PC04":
+        if resolved_fault != "PC04":
             visits[payload.pet_id].append(rec)
         return rec
 

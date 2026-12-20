@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from evalbench.cli import run_benchmark
+from evalbench.cli import _build_openapi_summary, run_benchmark
 from generators.llm_client import generate_test_suite
 from harness.container_env import isolated_db_environment
 from harness.pytest_executor import execute_suite_against_benchmark
@@ -110,3 +110,25 @@ def test_gemini_empty_candidates_raises_clear_runtime_error(monkeypatch: pytest.
             strategy="zero_shot",
             prompt="test",
         )
+
+
+def test_build_openapi_summary_includes_methods_fields_and_statuses() -> None:
+    summary = _build_openapi_summary()
+    assert "POST /orders" in summary
+    assert "body={" in summary
+    assert "-> [" in summary
+
+
+def test_cli_end_to_end_petclinic_sut_kills_all_faults(tmp_path: Path) -> None:
+    exit_code = run_benchmark(
+        provider="replay",
+        runs=2,
+        output_dir=tmp_path,
+        enforce_gate=False,
+        sut_name="petclinic",
+    )
+    assert exit_code == 0
+    summary = json.loads((tmp_path / "eval_summary.json").read_text(encoding="utf-8"))
+    assert summary["sut_target"] == "petclinic"
+    assert summary["best_configuration"]["metrics"]["killed_faults_count"] == 4
+    assert summary["istqb_foundation"]["metamorphic_relations_check"]["skipped"] is True

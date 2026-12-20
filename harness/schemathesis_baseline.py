@@ -10,7 +10,7 @@ from hypothesis import HealthCheck, given, settings
 
 from sut.app.database import reset_and_seed_db
 from sut.app.fault_flags import ALL_FAULT_IDS, fault_switchboard
-from sut.app.main import create_app
+from sut.registry import get_sut_target
 
 
 @dataclass(frozen=True)
@@ -23,26 +23,41 @@ class SchemathesisBaselineReport:
 
 
 def run_schemathesis_baseline(
-    *, max_examples_per_op: int = 5, fault_ids: tuple[str, ...] = ALL_FAULT_IDS
+    *,
+    max_examples_per_op: int = 5,
+    fault_ids: tuple[str, ...] | None = None,
+    sut_name: str = "order_inventory",
 ) -> SchemathesisBaselineReport:
     """
     Runs Schemathesis OpenAPI schema/status fuzzing on S_0 and fault variants.
     Demonstrates empirically that schema-valid 200 OK semantic faults evade schema fuzzing.
     """
-    app = create_app()
+    sut_target = get_sut_target(sut_name)
+    effective_faults = fault_ids if fault_ids is not None else sut_target.fault_ids
+    app = sut_target.create_app_fn(None)
     schema = schemathesis.openapi.from_asgi("/openapi.json", app)
-    reset_and_seed_db()
-    tok = TestClient(app).post(
-        "/auth/token", json={"username": "alice", "password": "alice-pass"}
-    ).json()["access_token"]
-    auth_headers = {"Authorization": f"Bearer {tok}"}
+    auth_headers: dict[str, str] = {}
+    if sut_target.needs_db_reset:
+        reset_and_seed_db()
+        tok = TestClient(app).post(
+            "/auth/token", json={"username": "alice", "password": "alice-pass"}
+        ).json()["access_token"]
+        auth_headers = {"Authorization": f"Bearer {tok}"}
 
     def _run_once(fault_id: str | None) -> tuple[int, int]:
-        reset_and_seed_db()
+        if sut_target.needs_db_reset:
+            reset_and_seed_db()
+        else:
+            schema_app = sut_target.create_app_fn(fault_id)
+            local_schema = schemathesis.openapi.from_asgi("/openapi.json", schema_app)
+        active_schema = schema if sut_target.needs_db_reset else local_schema
         checks = 0
         failures = 0
-        with fault_switchboard.activate(fault_id):
-            for endpoint_res in schema.get_all_operations():
+        ctx = fault_switchboard.activate(fault_id) if sut_target.needs_db_reset else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            for endpoint_res in active_schema.get_all_operations():
                 op = endpoint_res.ok()
                 if op is None:
                     continue
@@ -68,11 +83,14 @@ def run_schemathesis_baseline(
                     _check()
                 except Exception:
                     failures += 1
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
         return checks, failures
 
     s0_checks, s0_failures = _run_once(None)
     caught_ids: list[str] = []
-    for fid in fault_ids:
+    for fid in effective_faults:
         _, f_failures = _run_once(fid)
         if f_failures > s0_failures:
             caught_ids.append(fid)
@@ -80,7 +98,7 @@ def run_schemathesis_baseline(
     return SchemathesisBaselineReport(
         schema_checks_s0=s0_checks,
         s0_failures=s0_failures,
-        semantic_faults_tested=len(fault_ids),
+        semantic_faults_tested=len(effective_faults),
         semantic_faults_caught_by_schema=len(caught_ids),
         caught_fault_ids=caught_ids,
     )
