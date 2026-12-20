@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import pytest
 import yaml
 
 from harness.pytest_executor import execute_suite_against_benchmark

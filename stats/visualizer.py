@@ -43,7 +43,7 @@ def generate_charts(units: list[dict], entropy_weights: dict[str, float], charts
     tapits = [u["metrics"]["t_apit_abs"] for u in units]
     fig, ax = plt.subplots(figsize=(7.2, 4.8))
     ax.scatter(covs, tapits, c="#059669", s=70, alpha=0.85, edgecolors="#064e3b")
-    for lbl, cx, ty in zip(names, covs, tapits):
+    for lbl, cx, ty in zip(names, covs, tapits, strict=True):
         ax.annotate(lbl, (cx, ty), textcoords="offset points", xytext=(5, 4), fontsize=7)
     ax.set_xlabel("Stateful & White-Box Coverage (D_SC)")
     ax.set_ylabel("T-APIT_abs")

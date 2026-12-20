@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from metrics.ast_stability import compute_s_jsd, compute_sce, evaluate_generation_stability
+from metrics.ast_stability import evaluate_generation_stability
 from metrics.oracle_analyzer import compute_oes
 from metrics.t_apit import (
     TAPITUnitInput,

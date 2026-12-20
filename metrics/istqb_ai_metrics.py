@@ -8,7 +8,6 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from harness.container_env import isolated_db_environment
-from sut.app.database import reset_and_seed_db
 from sut.app.fault_flags import fault_switchboard
 from sut.app.main import create_app
 

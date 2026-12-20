@@ -272,7 +272,7 @@ def run_benchmark(
             per_run_oes: list[float] = []
             per_run_exec = []
             per_run_scans = []
-            for r_ext, code in zip(extracted_runs, codes):
+            for _r_ext, code in zip(extracted_runs, codes, strict=True):
                 scan_i = scan_test_suite(code)
                 exec_i = execute_suite_against_benchmark(
                     code,
@@ -355,7 +355,7 @@ def run_benchmark(
             total_cost = round(sum(r.estimated_cost_usd for r in extracted_runs), 6)
             trusted_tests = sum(
                 s.total_tests
-                for s, o, e in zip(per_run_scans, per_run_oes, per_run_exec)
+                for s, o, e in zip(per_run_scans, per_run_oes, per_run_exec, strict=True)
                 if o >= 0.80 and e.nfr >= 0.99
             )
 

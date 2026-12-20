@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, given, settings
 
 from sut.app.database import reset_and_seed_db
-from sut.app.fault_flags import ALL_FAULT_IDS, fault_switchboard
+from sut.app.fault_flags import fault_switchboard
 from sut.registry import get_sut_target
 
 
