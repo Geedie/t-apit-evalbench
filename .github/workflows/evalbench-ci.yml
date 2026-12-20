@@ -72,7 +72,7 @@ jobs:
       - name: Verify container entrypoint
         run: docker run --rm t-apit-evalbench:smoke --help
       - name: Trivy scan runtime image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: "t-apit-evalbench:smoke"
           format: "table"
