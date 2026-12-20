@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from sut.registry import get_sut_target
 
@@ -51,7 +52,7 @@ def extract_openapi_contract(spec: dict) -> dict[str, dict[str, list[str]]]:
 def diff_contracts(
     baseline: dict[str, dict[str, list[str]]],
     current: dict[str, dict[str, list[str]]],
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """Computes added, removed, changed, and breaking contract differences."""
     baseline_keys = set(baseline)
     current_keys = set(current)
