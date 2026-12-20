@@ -50,8 +50,9 @@ def create_petclinic_app(*, active_fault: str | None = None) -> FastAPI:
     @app.post("/api/owners", status_code=201)
     def create_owner(payload: OwnerCreate) -> dict:
         seq["owner"] += 1
-        rec = {"id": seq["owner"], "name": payload.name, "city": payload.city}
-        owners[rec["id"]] = rec
+        owner_id = seq["owner"]
+        rec = {"id": owner_id, "name": payload.name, "city": payload.city}
+        owners[owner_id] = rec
         return rec
 
     @app.post("/api/pets", status_code=201)
@@ -65,16 +66,17 @@ def create_petclinic_app(*, active_fault: str | None = None) -> FastAPI:
         if resolved_fault != "PC02" and any(p["microchip"] == payload.microchip for p in pets.values()):
             raise HTTPException(status_code=409, detail="Duplicate microchip")
         seq["pet"] += 1
+        pet_id = seq["pet"]
         rec = {
-            "id": seq["pet"],
+            "id": pet_id,
             "owner_id": payload.owner_id,
             "name": payload.name,
             "microchip": payload.microchip,
             "birth_date": payload.birth_date.isoformat(),
             "age_years": payload.age_years,
         }
-        pets[rec["id"]] = rec
-        visits[rec["id"]] = []
+        pets[pet_id] = rec
+        visits[pet_id] = []
         return rec
 
     @app.post("/api/visits", status_code=201)
