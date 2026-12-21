@@ -51,6 +51,7 @@ class BenchmarkExecutionResult:
     line_coverage: float
     branch_coverage: float
     d_sc: float
+    s0_error_types: tuple[str, ...] = ()
 
 
 def _load_test_functions(test_file: Path):
@@ -152,6 +153,7 @@ def _run_inprocess_once(
     fault_id: str | None,
     measure_cov: bool = False,
     target: SUTTarget | None = None,
+    error_sink: list[str] | None = None,
 ) -> tuple[bool, dict[str, float], float, float]:
     """Runs all test_* functions in-process against a clean isolated SUT."""
     sut_target = target or get_sut_target("order_inventory")
@@ -180,8 +182,10 @@ def _run_inprocess_once(
                         _invoke_test_fn(fn, client)
                     except _UnsupportedInProcessSignature:
                         raise
-                    except Exception:
+                    except Exception as exc:
                         all_passed = False
+                        if error_sink is not None:
+                            error_sink.append(type(exc).__name__)
         else:
             for fn in funcs:
                 fn_app = sut_target.create_app_fn(fault_id)
@@ -193,8 +197,10 @@ def _run_inprocess_once(
                     _invoke_test_fn(fn, client)
                 except _UnsupportedInProcessSignature:
                     raise
-                except Exception:
+                except Exception as exc:
                     all_passed = False
+                    if error_sink is not None:
+                        error_sink.append(type(exc).__name__)
                 finally:
                     for key in getattr(fn_tracker, "hit_2xx", set()):
                         tracker.hit_2xx.add(key)
@@ -202,8 +208,10 @@ def _run_inprocess_once(
                         tracker.hit_4xx.add(key)
     except _UnsupportedInProcessSignature:
         raise
-    except Exception:
+    except Exception as exc:
         all_passed = False
+        if error_sink is not None:
+            error_sink.append(type(exc).__name__)
     finally:
         if cov is not None:
             cov.stop()
@@ -407,12 +415,17 @@ def execute_suite_against_benchmark(
         if executor_mode == "inprocess":
             try:
                 s0_outcomes: list[bool] = []
+                s0_errors: list[str] = []
                 oc_summary = {"oc_2xx": 0.0, "oc_4xx": 0.0, "oc_combined": 0.0}
                 lc = 0.0
                 bc = 0.0
                 for idx in range(repetitions):
                     passed, oc_rep, rep_lc, rep_bc = _run_inprocess_once(
-                        test_file, fault_id=None, measure_cov=(idx == 0), target=sut_target
+                        test_file,
+                        fault_id=None,
+                        measure_cov=(idx == 0),
+                        target=sut_target,
+                        error_sink=s0_errors if idx == 0 else None,
                     )
                     s0_outcomes.append(passed)
                     if idx == 0:
@@ -447,6 +460,7 @@ def execute_suite_against_benchmark(
                     line_coverage=lc,
                     branch_coverage=bc,
                     d_sc=d_sc,
+                    s0_error_types=tuple(sorted(set(s0_errors))),
                 )
             except _UnsupportedInProcessSignature:
                 pass  # Automatically fall back to full pytest subprocess runner

@@ -2,7 +2,7 @@
 You are a Principal SDET combining Chain-of-Clause reasoning, Few-Shot exemplars, and ISTQB CT-AI / CT-GenAI quality gates.
 
 [CONTEXT]
-Target: {{ sut_context | default("FastAPI Order & Inventory microservice evaluated under T-APIT EvalBench (12 semantic faults F01-F12, Metamorphic Relations, and BOLA security).") }}
+Target: {{ sut_context | default("FastAPI Order & Inventory microservice evaluated under T-APIT EvalBench (16 semantic faults F01-F16, concurrency TOCTOU, Metamorphic Relations, and BOLA security).") }}
 
 [INSTRUCTION]
 Synthesize a high-reliability pytest suite that:

@@ -18,21 +18,36 @@ from harness.pytest_executor import execute_suite_against_benchmark
 from harness.schemathesis_baseline import run_schemathesis_baseline
 from metrics.ast_stability import evaluate_generation_stability
 from metrics.deepeval_adapter import check_deepeval_available, evaluate_semantic_oracle_alignment
+from metrics.failure_taxonomy import (
+    aggregate_cohort_taxonomy,
+    aggregate_unit_taxonomy,
+    classify_run_failures,
+)
 from metrics.istqb_ai_metrics import (
     compute_margin_of_error,
     compute_oracle_confusion_metrics,
     estimate_energy_and_co2,
     run_metamorphic_relations_check,
 )
+from metrics.mutation_calibration import (
+    calibrate_oes_with_mutation,
+    evaluate_suite_mutation_score,
+    generate_service_mutants,
+)
 from metrics.oracle_analyzer import compute_oes
 from metrics.smell_security_scanner import scan_test_suite
 from metrics.t_apit import (
     TAPITUnitInput,
+    compare_aggregation_models,
     compute_cohort_t_apit_ent,
     compute_t_apit_abs,
+    compute_t_apit_geom,
+    compute_t_apit_penalized,
     evaluate_quality_gate,
+    run_sensitivity_and_ablation_study,
 )
 from stats.hypothesis_tests import (
+    compute_pareto_frontier,
     compute_tail_and_cost_metrics,
     run_friedman,
     run_kendall_tau,
@@ -106,6 +121,7 @@ def run_benchmark(
     timeout_seconds: int = 60,
     save_suites_dir: Path | None = None,
     replay_from_dir: Path | None = None,
+    calibrate_mutation: bool = True,
 ) -> int:
     if runs < 1:
         raise ValueError("runs must be >= 1")
@@ -125,13 +141,16 @@ def run_benchmark(
     resolved_nfr_reps = max(1, nfr_repetitions if nfr_repetitions is not None else runs)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    openapi_summary = _build_openapi_summary(sut_target.create_app_fn(None))
+    app_for_spec = sut_target.create_app_fn(None)
+    openapi_summary = _build_openapi_summary(app_for_spec)
+    valid_paths = set(app_for_spec.openapi().get("paths", {}).keys())
 
     model_ids = models if models else _default_models_for_provider(provider)
     strategies = selected_strategies
 
     cohort_units: list[TAPITUnitInput] = []
     unit_details: dict[str, dict] = {}
+    representative_codes: dict[str, str] = {}
     strategy_oes_groups: dict[str, list[float]] = {s: [] for s in strategies}
 
     # 1. Human Baseline evaluation
@@ -168,8 +187,27 @@ def run_benchmark(
         hardcoded_secrets=human_scan.hardcoded_secrets,
     )
     cohort_units.append(human_unit)
+    representative_codes["human_baseline"] = human_code
     human_abs = compute_t_apit_abs(human_unit)
+    human_geom = compute_t_apit_geom(human_unit)
+    human_pen = compute_t_apit_penalized(human_unit)
     human_gate = evaluate_quality_gate(human_unit, human_abs)
+    human_tax = aggregate_unit_taxonomy(
+        [
+            classify_run_failures(
+                code=human_code,
+                csr=1.0,
+                passed_clean_s0=human_exec.passed_clean_s0,
+                s0_error_types=human_exec.s0_error_types,
+                killed_fault_ids=human_exec.killed_fault_ids,
+                target_fault_ids=fault_ids,
+                status_only_tests=human_scan.status_only_tests,
+                empty_tests=human_scan.empty_tests,
+                tautological_oracles=human_scan.tautological_oracles,
+                valid_paths=valid_paths,
+            )
+        ]
+    )
     unit_details["human_baseline"] = {
         "unit_id": "human_baseline",
         "model_id": "human_engineer",
@@ -177,6 +215,8 @@ def run_benchmark(
         "temperature": 0.0,
         "repetitions_k": runs,
         "total_tokens": 0,
+        "avg_tokens_per_run": 0.0,
+        "mean_latency_ms": 0.0,
         "estimated_cost_usd": 0.0,
         "funnel": {"msr": 1.0, "csr": 1.0, "raw_pass_rate_s0": human_exec.raw_pass_rate_s0},
         "coverage": {
@@ -189,6 +229,9 @@ def run_benchmark(
         "dimensions_absolute": human_unit.as_dict(),
         "metrics": {
             "t_apit_abs": human_abs,
+            "t_apit_geom": human_geom,
+            "t_apit_penalized": human_pen,
+            "compensation_gap": round(human_abs - human_geom, 4),
             "oes": human_oes.oes,
             "oes_median": human_oes.oes,
             "killed_faults_count": human_oes.killed_faults,
@@ -223,6 +266,7 @@ def run_benchmark(
             "smell_density_per_100_loc": human_scan.smell_density_per_100_loc,
         },
         "quality_gate": {"passed": human_gate.passed, "violations": human_gate.violations},
+        "failure_taxonomy": human_tax,
     }
 
     # 2. Evaluate EVERY individual run (0..runs-1) per (model, strategy) for true P25 & OER
@@ -272,7 +316,8 @@ def run_benchmark(
             per_run_oes: list[float] = []
             per_run_exec = []
             per_run_scans = []
-            for _r_ext, code in zip(extracted_runs, codes, strict=True):
+            per_run_tax: list[dict] = []
+            for r_ext, code in zip(extracted_runs, codes, strict=True):
                 scan_i = scan_test_suite(code)
                 exec_i = execute_suite_against_benchmark(
                     code,
@@ -292,6 +337,20 @@ def run_benchmark(
                 per_run_oes.append(oes_i.oes)
                 per_run_exec.append(exec_i)
                 per_run_scans.append(scan_i)
+                per_run_tax.append(
+                    classify_run_failures(
+                        code=code,
+                        csr=r_ext.csr,
+                        passed_clean_s0=exec_i.passed_clean_s0,
+                        s0_error_types=exec_i.s0_error_types,
+                        killed_fault_ids=exec_i.killed_fault_ids,
+                        target_fault_ids=fault_ids,
+                        status_only_tests=scan_i.status_only_tests,
+                        empty_tests=scan_i.empty_tests,
+                        tautological_oracles=scan_i.tautological_oracles,
+                        valid_paths=valid_paths,
+                    )
+                )
 
             strategy_oes_groups[strategy].extend(per_run_oes)
 
@@ -348,10 +407,17 @@ def run_benchmark(
                 hardcoded_secrets=max_sec,
             )
             cohort_units.append(unit)
+            representative_codes[unit_id] = codes[0]
             t_abs = compute_t_apit_abs(unit)
+            t_geom = compute_t_apit_geom(unit)
+            t_pen = compute_t_apit_penalized(unit)
             gate = evaluate_quality_gate(unit, t_abs)
 
             total_tokens = sum(r.total_tokens for r in extracted_runs)
+            avg_tokens = round(total_tokens / max(1, runs), 2)
+            mean_latency = round(
+                statistics.fmean(r.generation_latency_ms for r in extracted_runs), 2
+            )
             total_cost = round(sum(r.estimated_cost_usd for r in extracted_runs), 6)
             trusted_tests = sum(
                 s.total_tests
@@ -375,6 +441,8 @@ def run_benchmark(
                 "temperature": temperature,
                 "repetitions_k": runs,
                 "total_tokens": total_tokens,
+                "avg_tokens_per_run": avg_tokens,
+                "mean_latency_ms": mean_latency,
                 "estimated_cost_usd": total_cost,
                 "per_run_oes": per_run_oes,
                 "funnel": {
@@ -392,6 +460,9 @@ def run_benchmark(
                 "dimensions_absolute": unit.as_dict(),
                 "metrics": {
                     "t_apit_abs": t_abs,
+                    "t_apit_geom": t_geom,
+                    "t_apit_penalized": t_pen,
+                    "compensation_gap": round(t_abs - t_geom, 4),
                     "oes": round(mean_oes, 4),
                     "oes_median": tail_cost.median,
                     "killed_faults_count": len(union_killed),
@@ -425,6 +496,7 @@ def run_benchmark(
                     "smell_density_per_100_loc": mean_smell_density,
                 },
                 "quality_gate": {"passed": gate.passed, "violations": gate.violations},
+                "failure_taxonomy": aggregate_unit_taxonomy(per_run_tax),
             }
 
     ent_scores, ent_weights = compute_cohort_t_apit_ent(cohort_units)
@@ -456,7 +528,50 @@ def run_benchmark(
     sorted_units = sorted(
         unit_details.values(), key=lambda x: x["metrics"]["t_apit_abs"], reverse=True
     )
-    chart_files = generate_charts(sorted_units, ent_weights, output_dir / "charts")
+
+    aggregation_comparison = compare_aggregation_models(cohort_units)
+    sensitivity_ablation = run_sensitivity_and_ablation_study(cohort_units)
+    failure_taxonomy_summary = aggregate_cohort_taxonomy(
+        {uid: d["failure_taxonomy"] for uid, d in unit_details.items() if uid != "human_baseline"}
+    )
+    ai_points = [
+        {
+            "unit_id": uid,
+            "t_apit_abs": d["metrics"]["t_apit_abs"],
+            "avg_tokens_per_run": d["avg_tokens_per_run"],
+            "mean_latency_ms": d["mean_latency_ms"],
+        }
+        for uid, d in unit_details.items()
+        if uid != "human_baseline"
+    ]
+    pareto_analysis = {
+        "trustworthiness_vs_tokens": compute_pareto_frontier(
+            ai_points, x_key="avg_tokens_per_run", y_key="t_apit_abs"
+        ),
+        "trustworthiness_vs_latency": compute_pareto_frontier(
+            ai_points, x_key="mean_latency_ms", y_key="t_apit_abs"
+        ),
+    }
+
+    if calibrate_mutation and sut_name == "order_inventory":
+        mutants = generate_service_mutants(max_mutants=12)
+        calib_pairs: list[tuple[str, float, float]] = []
+        for uid, d in unit_details.items():
+            rep_code = representative_codes.get(uid, "")
+            mut_res = evaluate_suite_mutation_score(
+                rep_code, mutants=mutants, sut_name=sut_name
+            )
+            calib_pairs.append((uid, d["metrics"]["oes"], mut_res.mutation_score))
+        mutation_calibration = calibrate_oes_with_mutation(calib_pairs)
+    else:
+        mutation_calibration = {
+            "skipped": True,
+            "reason": "Disabled or non-order_inventory SUT",
+        }
+
+    chart_files = generate_charts(
+        sorted_units, ent_weights, output_dir / "charts", pareto_analysis=pareto_analysis
+    )
 
     ai_best = max(
         (v for k, v in unit_details.items() if k != "human_baseline"),
@@ -496,6 +611,11 @@ def run_benchmark(
             "kendall_tau_coverage_vs_t_apit": {"tau": tau, "p_value": tau_p},
             "shannon_entropy_weights": ent_weights,
         },
+        "aggregation_comparison": aggregation_comparison,
+        "sensitivity_ablation": sensitivity_ablation,
+        "mutation_calibration": mutation_calibration,
+        "failure_taxonomy_summary": failure_taxonomy_summary,
+        "pareto_analysis": pareto_analysis,
     }
     cohort_payload = {
         "schema_version": "1.0.0",
@@ -554,6 +674,7 @@ def main() -> None:
     run_p.add_argument("--timeout", type=int, default=60)
     run_p.add_argument("--save-suites", type=Path, default=None)
     run_p.add_argument("--replay-from", type=Path, default=None)
+    run_p.add_argument("--no-calibrate-mutation", action="store_true")
 
     cert_p = sub.add_parser("certify-playwright", help="Certify TypeScript Playwright suite")
     cert_p.add_argument("--suite-dir", type=Path, required=True)
@@ -579,6 +700,10 @@ def main() -> None:
     drift_p.add_argument("--update-baseline", action="store_true")
     drift_p.add_argument("--enforce-gate", action="store_true")
 
+    cal_p = sub.add_parser("calibrate-oes", help="Calibrate OES against AST service mutants")
+    cal_p.add_argument("--max-mutants", type=int, default=12)
+    cal_p.add_argument("--output", type=Path, default=Path("reports"))
+
     args = parser.parse_args()
     if args.command == "run":
         sys.exit(
@@ -596,6 +721,7 @@ def main() -> None:
                 timeout_seconds=args.timeout,
                 save_suites_dir=args.save_suites,
                 replay_from_dir=args.replay_from,
+                calibrate_mutation=not args.no_calibrate_mutation,
             )
         )
     if args.command == "certify-playwright":
@@ -629,6 +755,44 @@ def main() -> None:
         )
         print(json.dumps(report, indent=2))
         sys.exit(code)
+    if args.command == "calibrate-oes":
+        sut_target = get_sut_target("order_inventory")
+        mutants = generate_service_mutants(max_mutants=args.max_mutants)
+        suites: list[tuple[str, str]] = [
+            ("human_baseline", sut_target.baseline_test_path.read_text(encoding="utf-8")),
+        ]
+        for model_id in ("commercial-llm-profile", "quantized-slm-q4-profile"):
+            for strat in ("zero_shot", "few_shot", "chain_of_code", "combined"):
+                ext = generate_and_extract(
+                    provider="replay",
+                    model_id=model_id,
+                    strategy=strat,
+                    openapi_summary="",
+                    run_index=0,
+                    sut_name="order_inventory",
+                )
+                suites.append((f"{model_id}::{strat}", ext.extracted_code))
+        pairs: list[tuple[str, float, float]] = []
+        for uid, code in suites:
+            ex = execute_suite_against_benchmark(
+                code, repetitions=1, fault_ids=sut_target.fault_ids, sut_name="order_inventory"
+            )
+            sc = scan_test_suite(code)
+            triv = sc.empty_tests + sc.tautological_oracles + sc.status_only_tests
+            oes_res = compute_oes(
+                passed_clean_s0=ex.passed_clean_s0,
+                killed_fault_ids=ex.killed_fault_ids,
+                total_faults=len(sut_target.fault_ids),
+                trivial_oracle_ratio=triv / max(1, sc.total_tests),
+            )
+            mut_res = evaluate_suite_mutation_score(code, mutants=mutants, sut_name="order_inventory")
+            pairs.append((uid, oes_res.oes, mut_res.mutation_score))
+        calib_report = calibrate_oes_with_mutation(pairs)
+        args.output.mkdir(parents=True, exist_ok=True)
+        out_path = args.output / "oes_mutation_calibration.json"
+        out_path.write_text(json.dumps(calib_report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(calib_report, indent=2))
+        sys.exit(0)
 
 
 if __name__ == "__main__":

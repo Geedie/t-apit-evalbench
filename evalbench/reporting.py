@@ -104,7 +104,34 @@ def write_benchmark_reports(
             f"- Metamorphic Testing: `{mr_check['passed_count']}/{mr_check['total_count']}` relations passed (`passed={mr_check['passed']}`)",
             f"- Estimated Benchmark Energy & Carbon Footprint: `{total_energy_wh} Wh` / `{total_co2_grams} gCO2`",
             "",
-            "## 5. Generated Figures",
+            "## 5. Non-Compensatory Aggregation & Sensitivity / Ablation Study",
+            f"- Kendall's $\\tau$ (`T-APIT_abs` vs `T-APIT_geom`): `{summary_payload.get('aggregation_comparison', {}).get('kendall_tau_abs_vs_geom', {})}`",
+            f"- Kendall's $\\tau$ (`T-APIT_abs` vs `T-APIT_penalized`): `{summary_payload.get('aggregation_comparison', {}).get('kendall_tau_abs_vs_penalized', {})}`",
+            f"- Flagged Compensated Units: `{summary_payload.get('aggregation_comparison', {}).get('flagged_compensated_units', [])}`",
+            f"- Monte Carlo $\\pm 10\\%$ Weight Perturbation: `{summary_payload.get('sensitivity_ablation', {}).get('monte_carlo', {})}`",
+            f"- Leave-One-Dimension-Out (LODO) Ablation: `{summary_payload.get('sensitivity_ablation', {}).get('lodo_ablation', {})}`",
+            "",
+            "## 6. Mutation-Calibrated OES",
+            *(
+                [
+                    f"- Skipped: `{summary_payload.get('mutation_calibration', {}).get('reason', 'n/a')}`"
+                ]
+                if summary_payload.get("mutation_calibration", {}).get("skipped")
+                else [
+                    f"- Backend: `{summary_payload.get('mutation_calibration', {}).get('backend')}` (Sample size: `{summary_payload.get('mutation_calibration', {}).get('sample_size')}`)",
+                    f"- Pearson $r$ = `{summary_payload.get('mutation_calibration', {}).get('pearson_r')}`, Spearman $\\rho$ = `{summary_payload.get('mutation_calibration', {}).get('spearman_rho')}`, Kendall's $\\tau$ = `{summary_payload.get('mutation_calibration', {}).get('kendall_tau')}`, MAE = `{summary_payload.get('mutation_calibration', {}).get('mae')}`",
+                ]
+            ),
+            "",
+            "## 7. Root-Cause Failure Taxonomy (AI Runs)",
+            f"- Total Failure Signals: `{summary_payload.get('failure_taxonomy_summary', {}).get('total_failure_signals', 0)}`",
+            f"- Counts by Category: `{json.dumps(summary_payload.get('failure_taxonomy_summary', {}).get('counts_by_category', {}))}`",
+            "",
+            "## 8. Pareto Frontier (Trustworthiness vs. Cost & Latency)",
+            f"- Frontier (Tokens): `{summary_payload.get('pareto_analysis', {}).get('trustworthiness_vs_tokens', {}).get('frontier_unit_ids', [])}`",
+            f"- Frontier (Latency): `{summary_payload.get('pareto_analysis', {}).get('trustworthiness_vs_latency', {}).get('frontier_unit_ids', [])}`",
+            "",
+            "## 9. Generated Figures",
             *[f"- [`charts/{name}`](./charts/{name})" for name in chart_files],
         ]
     )

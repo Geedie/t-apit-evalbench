@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 import numpy as np
 from scipy import stats
 
@@ -78,3 +79,45 @@ def run_kendall_tau(x: list[float], y: list[float]) -> tuple[float, float]:
         return (0.0, 1.0)
     tau, p_val = stats.kendalltau(x, y)
     return (round(float(tau), 4), round(float(p_val), 6))
+
+
+def compute_pareto_frontier(
+    points: list[dict[str, Any]],
+    *,
+    x_key: str,
+    y_key: str = "t_apit_abs",
+    minimize_x: bool = True,
+    maximize_y: bool = True,
+) -> dict[str, Any]:
+    """Partitions configurations into Pareto-optimal frontier and dominated points."""
+    frontier: list[dict[str, Any]] = []
+    dominated: list[dict[str, Any]] = []
+
+    def _dominates(b: dict[str, Any], a: dict[str, Any]) -> bool:
+        bx, by = float(b[x_key]), float(b[y_key])
+        ax, ay = float(a[x_key]), float(a[y_key])
+        no_worse_x = (bx <= ax) if minimize_x else (bx >= ax)
+        no_worse_y = (by >= ay) if maximize_y else (by <= ay)
+        strictly_better_x = (bx < ax) if minimize_x else (bx > ax)
+        strictly_better_y = (by > ay) if maximize_y else (by < ay)
+        return no_worse_x and no_worse_y and (strictly_better_x or strictly_better_y)
+
+    for idx, pt in enumerate(points):
+        is_dom = any(
+            j != idx and _dominates(other, pt) for j, other in enumerate(points)
+        )
+        if is_dom:
+            dominated.append(pt)
+        else:
+            frontier.append(pt)
+
+    frontier_sorted = sorted(frontier, key=lambda p: (float(p[x_key]), -float(p[y_key])))
+    dominated_sorted = sorted(dominated, key=lambda p: (float(p[x_key]), -float(p[y_key])))
+    return {
+        "x_metric": x_key,
+        "y_metric": y_key,
+        "frontier": frontier_sorted,
+        "dominated": dominated_sorted,
+        "frontier_unit_ids": [str(p["unit_id"]) for p in frontier_sorted],
+        "dominated_unit_ids": [str(p["unit_id"]) for p in dominated_sorted],
+    }

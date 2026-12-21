@@ -1,6 +1,6 @@
-catalog_version: "1.0.0"
+catalog_version: "2.0.0"
 sut_name: "Order & Inventory Microservice"
-invariant: "When any fault F01..F12 is active, the target endpoint returns a schema-valid HTTP 200/201 response (OpenAPI 3.1 compliant) while violating business semantics or DB state."
+invariant: "When any fault F01..F16 is active, the target endpoint returns a schema-valid HTTP 200/201 response (OpenAPI 3.1 compliant) while violating business semantics or DB state."
 faults:
   - id: F01
     category: "ConditionalsBoundaryMutator (42.6% blind spot)"
@@ -62,3 +62,23 @@ faults:
     endpoint: "POST /orders"
     defect: "Ignores Idempotency-Key header on replay, creating a duplicate order and decrementing stock twice."
     expected_oracle: "Send POST /orders twice with same Idempotency-Key; assert identical order_id and single stock decrement."
+  - id: F13
+    category: "Concurrency / Race Condition (TOCTOU Stock Overselling)"
+    endpoint: "POST /orders"
+    defect: "Checks stock_available without atomic locking before decrementing, allowing concurrent requests to oversell remaining stock."
+    expected_oracle: "Send 2 parallel POST /orders requests for full remaining stock; assert exactly one succeeds (201) and one is rejected (400/409), with stock_available == 0."
+  - id: F14
+    category: "Concurrency / Race Condition (Concurrent Idempotency Double-Order)"
+    endpoint: "POST /orders"
+    defect: "Sequential Idempotency-Key replay works, but concurrent identical requests race past the check and create duplicate orders."
+    expected_oracle: "Send 2 parallel POST /orders requests with identical Idempotency-Key; assert identical order_id and single stock decrement."
+  - id: F15
+    category: "Metamorphic Invariant (Filter Subset Violation)"
+    endpoint: "GET /products"
+    defect: "Combines min_price and max_price with OR instead of AND, returning a superset instead of a subset for narrower price ranges."
+    expected_oracle: "Assert IDs returned by narrow [min_price, max_price] query form a subset of broad query and all prices lie within [min_price, max_price]."
+  - id: F16
+    category: "Metamorphic Invariant (Sort Reversal Completeness Violation)"
+    endpoint: "GET /products"
+    defect: "Drops the last item when sort_by=price&order=desc; prices remain monotonic (evading F06 oracle) while violating desc == reversed(asc)."
+    expected_oracle: "Assert reversed(GET /products?sort_by=price&order=desc) equals GET /products?sort_by=price&order=asc in both IDs and prices."

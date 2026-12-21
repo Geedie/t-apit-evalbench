@@ -43,13 +43,20 @@ def test_cli_end_to_end_generates_reports_charts_and_passes_gate(tmp_path: Path)
     cohort = json.loads((tmp_path / "cohort_comparison.json").read_text(encoding="utf-8"))
     report_md = (tmp_path / "benchmark_report.md").read_text(encoding="utf-8")
 
-    assert summary["schemathesis_baseline"]["semantic_faults_tested"] == 12
+    assert summary["schemathesis_baseline"]["semantic_faults_tested"] == 16
     assert summary["schemathesis_baseline"]["semantic_faults_caught_by_schema"] == 0
     assert "friedman_oes_by_strategy" in summary["statistical_tests"]
     assert "chi2" in summary["statistical_tests"]["friedman_oes_by_strategy"]
-    assert len(summary["charts"]) == 3
+    assert len(summary["charts"]) == 4
+    assert "pareto_frontier.png" in summary["charts"]
     for chart in summary["charts"]:
         assert (tmp_path / "charts" / chart).exists()
+
+    assert "aggregation_comparison" in summary
+    assert "sensitivity_ablation" in summary
+    assert "mutation_calibration" in summary
+    assert "failure_taxonomy_summary" in summary
+    assert "pareto_analysis" in summary
 
     unit_ids = {u["unit_id"] for u in cohort["units"]}
     assert "human_baseline" in unit_ids
@@ -59,7 +66,10 @@ def test_cli_end_to_end_generates_reports_charts_and_passes_gate(tmp_path: Path)
     assert human_unit["coverage"]["line_coverage"] > 0.5
     assert "oracle_confusion_metrics" in human_unit["metrics"]
     assert "moe_95_cl" in human_unit["metrics"]
+    assert "t_apit_geom" in human_unit["metrics"]
+    assert "t_apit_penalized" in human_unit["metrics"]
     assert "T-APIT_abs" in report_md
+    assert "Pareto Frontier" in report_md
 
 
 def test_subprocess_executor_captures_real_coverage_and_kills_faults() -> None:

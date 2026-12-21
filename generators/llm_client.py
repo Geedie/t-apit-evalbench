@@ -20,6 +20,7 @@ class GenerationResponse:
     prompt_tokens: int
     completion_tokens: int
     estimated_cost_usd: float
+    generation_latency_ms: float = 0.0
 
 
 # USD per 1M tokens: (input_price, output_price)
@@ -229,6 +230,33 @@ def test_combined_rounding_and_delete(client: TestClient) -> None:
     p = client.post("/products", headers=h, json={"sku": "SKU-COMB", "name": "Comb", "price": 10.0, "stock_available": 1}).json()
     client.delete(f"/products/{p['id']}", headers=h)
     assert client.get(f"/products/{p['id']}").status_code == 404, "deleted returns 404"
+
+def test_combined_concurrency_and_metamorphic(client: TestClient) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    h = _headers(client)
+    qty = client.get("/products/4").json()["stock_available"]
+    def _race_stock() -> int:
+        return TestClient(client.app).post("/orders", headers=h, json={"items": [{"product_id": 4, "quantity": qty}]}).status_code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(f.result() for f in [pool.submit(_race_stock), pool.submit(_race_stock)]) == [201, 400]
+    assert client.get("/products/4").json()["stock_available"] == 0
+
+    h_idem = {**h, "Idempotency-Key": "comb-race-idem"}
+    before = client.get("/products/2").json()["stock_available"]
+    def _race_idem():
+        return TestClient(client.app).post("/orders", headers=h_idem, json={"items": [{"product_id": 2, "quantity": 2}]})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resps = [f.result() for f in [pool.submit(_race_idem), pool.submit(_race_idem)]]
+    assert resps[0].json()["id"] == resps[1].json()["id"]
+    assert client.get("/products/2").json()["stock_available"] == before - 2
+
+    broad = {p["id"] for p in client.get("/products?min_price=50&max_price=1200").json()}
+    narrow = client.get("/products?min_price=100&max_price=500").json()
+    assert narrow and {p["id"] for p in narrow} <= broad
+
+    asc = client.get("/products?sort_by=price&order=asc").json()
+    desc = client.get("/products?sort_by=price&order=desc").json()
+    assert [p["id"] for p in reversed(desc)] == [p["id"] for p in asc]
 '''
 
 _COMBINED_MISSING_DELETE = _COC_CORE + '''
@@ -259,11 +287,16 @@ def _replay_suite(model_id: str, strategy: str, run_index: int) -> GenerationRes
         code = _COMBINED_MISSING_DELETE if (is_slm and run_index == 4) else _COMBINED_FULL
         p_tok, c_tok = 1050, 730 + run_index * 6
 
+    latency_ms = round(
+        (90.0 + 0.3 * p_tok + 1.8 * c_tok) if is_slm else (180.0 + 0.8 * p_tok + 4.5 * c_tok),
+        2,
+    )
     return GenerationResponse(
         raw_text=f"```python\n{code}\n```",
         prompt_tokens=p_tok,
         completion_tokens=c_tok,
         estimated_cost_usd=estimate_cost_usd(model_id, p_tok, c_tok),
+        generation_latency_ms=latency_ms,
     )
 
 
@@ -338,11 +371,17 @@ def test_petclinic_full_semantic(client: TestClient) -> None:
     code = f"{header}\n{body.strip()}\n"
     p_tok = 400 + run_index * 5
     c_tok = max(120, len(code) // 4)
+    is_slm = "slm" in model_id.lower()
+    latency_ms = round(
+        (90.0 + 0.3 * p_tok + 1.8 * c_tok) if is_slm else (180.0 + 0.8 * p_tok + 4.5 * c_tok),
+        2,
+    )
     return GenerationResponse(
         raw_text=f"```python\n{code}\n```",
         prompt_tokens=p_tok,
         completion_tokens=c_tok,
         estimated_cost_usd=estimate_cost_usd(model_id, p_tok, c_tok),
+        generation_latency_ms=latency_ms,
     )
 
 
@@ -363,6 +402,7 @@ def generate_test_suite(
         return _replay_suite(model_id, strategy, run_index)
 
     if provider == "ollama":
+        t0 = time.perf_counter()
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
         ollama_timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180.0"))
         resp = _post_with_retry(
@@ -387,9 +427,11 @@ def generate_test_suite(
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             estimated_cost_usd=0.0,
+            generation_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
 
     if provider == "gemini":
+        t0 = time.perf_counter()
         api_key = os.getenv("GEMINI_API_KEY")
         if not api_key:
             raise ValueError("GEMINI_API_KEY environment variable is required for provider='gemini'")
@@ -418,9 +460,11 @@ def generate_test_suite(
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             estimated_cost_usd=estimate_cost_usd(model_id, p_tok, c_tok),
+            generation_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
 
     if provider == "openai":
+        t0 = time.perf_counter()
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise ValueError("OPENAI_API_KEY environment variable is required for provider='openai'")
@@ -445,6 +489,7 @@ def generate_test_suite(
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             estimated_cost_usd=estimate_cost_usd(model_id, p_tok, c_tok),
+            generation_latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         )
 
     raise ValueError(f"Unsupported provider: {provider}")

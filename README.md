@@ -45,7 +45,7 @@ t-apit-eval certify-playwright --suite-dir path/to/playwright/tests --output rep
 ```
 
 ### 3) Chạy Benchmark Đánh Giá Độ Tin Cậy AI (`run`)
-Đánh giá 12 lỗi ngữ nghĩa có kiểm soát (`F01`–`F12`, đều trả về `HTTP 200/201` hợp lệ OpenAPI) đối chứng với `Schemathesis`:
+Đánh giá 16 lỗi ngữ nghĩa có kiểm soát (`F01`–`F16`, gồm lỗi đồng thời & metamorphic, đều trả về `HTTP 200/201` hợp lệ OpenAPI) đối chứng với `Schemathesis`:
 ```bash
 # Offline tái lập ($0)
 t-apit-eval run --provider replay --runs 5 --output reports --enforce-gate
@@ -63,7 +63,7 @@ t-apit-eval run --provider ollama --models qwen2.5-coder:7b --executor-mode subp
 - `empty_tests == 0`, `tautological_oracles == 0`, `hardcoded_secrets == 0`
 
 ## 4. Kiến Trúc Mô-đun
-- `sut/`: FastAPI Order & Inventory Microservice + 12 lỗi ngữ nghĩa (`F01`–`F12`) & SUT ngoại suy `external_petclinic`.
+- `sut/`: FastAPI Order & Inventory Microservice + 16 lỗi ngữ nghĩa (`F01`–`F16`) & SUT ngoại suy `external_petclinic`.
 - `generators/`: Prompt Jinja2 (`zero_shot`, `few_shot`, `coc`, `combined`) & client (`replay`, `ollama`, `gemini`, `openai`).
 - `harness/`: Thực thi cô lập (`inprocess`/`subprocess` + `coverage.py` + `EndpointCoverageTracker`) & `Schemathesis` baseline.
-- `metrics/` & `stats/`: `T-APIT_abs`, `T-APIT_ent`, `OES`, `tree-sitter` `SCE`/`S_JSD`, kiểm định phi tham số (*Kruskal–Wallis*, *Friedman*, *Kendall's τ*), và biểu đồ.
+- `metrics/` & `stats/`: `T-APIT_abs`, `T-APIT_ent`, `T-APIT_geom`/`T-APIT_penalized`, `OES`, `mutation_calibration`, `failure_taxonomy`, `tree-sitter` `SCE`/`S_JSD`, kiểm định phi tham số (*Kruskal–Wallis*, *Friedman*, *Kendall's τ*), Pareto frontier, và 4 biểu đồ.

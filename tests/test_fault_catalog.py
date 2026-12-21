@@ -1,4 +1,4 @@
-"""Verifies all 12 controlled semantic faults (F01..F12) are killed by Human Baseline."""
+"""Verifies all 16 controlled semantic faults (F01..F16) are killed by Human Baseline."""
 
 from __future__ import annotations
 
@@ -9,14 +9,15 @@ from harness.pytest_executor import execute_suite_against_benchmark
 from sut.app.fault_flags import ALL_FAULT_IDS
 
 
-def test_fault_catalog_has_all_12_faults() -> None:
+def test_fault_catalog_has_all_16_faults() -> None:
     catalog_path = Path(__file__).resolve().parents[1] / "fault_catalog" / "catalog.yaml"
     data = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
     ids = [f["id"] for f in data["faults"]]
+    assert len(ids) == 16
     assert ids == list(ALL_FAULT_IDS)
 
 
-def test_human_baseline_kills_all_12_semantic_faults() -> None:
+def test_human_baseline_kills_all_16_semantic_faults() -> None:
     baseline_path = (
         Path(__file__).resolve().parents[1] / "sut" / "tests" / "test_human_baseline.py"
     )

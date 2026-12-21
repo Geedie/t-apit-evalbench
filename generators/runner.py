@@ -21,6 +21,7 @@ class ExtractedSuite:
     csr: float
     total_tokens: int
     estimated_cost_usd: float
+    generation_latency_ms: float = 0.0
 
 
 def _sut_prompt_context(sut_name: str) -> str:
@@ -32,7 +33,7 @@ def _sut_prompt_context(sut_name: str) -> str:
         )
     return (
         "FastAPI Order & Inventory microservice (JWT /auth/token, products, coupons, 10% tax, "
-        "$15 shipping, BOLA tenant isolation, idempotency; faults F01-F12). "
+        "$15 shipping, BOLA tenant isolation, idempotency, concurrency TOCTOU, metamorphic filter/sort; faults F01-F16). "
         "Note: `client` and `auth_headers` fixtures are pre-configured."
     )
 
@@ -89,4 +90,5 @@ def generate_and_extract(
         csr=csr,
         total_tokens=resp.prompt_tokens + resp.completion_tokens,
         estimated_cost_usd=resp.estimated_cost_usd,
+        generation_latency_ms=resp.generation_latency_ms,
     )

@@ -1,7 +1,8 @@
-"""Human-written baseline test suite covering all 12 semantic business rules."""
+"""Human-written baseline test suite covering all 16 semantic business rules."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pytest
 from fastapi.testclient import TestClient
@@ -136,3 +137,69 @@ def test_f12_idempotency_key_prevents_duplicate_order(client: TestClient) -> Non
     assert r1.json()["id"] == r2.json()["id"], "Idempotent replay must return same order ID"
     after = client.get("/products/2").json()["stock_available"]
     assert after == before - 2, "Stock must be decremented only once"
+
+
+def test_f13_concurrent_orders_prevent_stock_overselling(client: TestClient) -> None:
+    headers = _auth_headers(client)
+    prod = client.get("/products/4").json()
+    qty = prod["stock_available"]
+
+    def _place() -> int:
+        c = TestClient(client.app)
+        return c.post(
+            "/orders",
+            headers=headers,
+            json={"items": [{"product_id": 4, "quantity": qty}]},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = sorted(f.result() for f in [pool.submit(_place), pool.submit(_place)])
+
+    assert statuses == [201, 400], f"Concurrent oversell must be prevented, got {statuses}"
+    assert client.get("/products/4").json()["stock_available"] == 0
+
+
+def test_f14_concurrent_idempotency_prevents_duplicate_order(client: TestClient) -> None:
+    headers = {**_auth_headers(client), "Idempotency-Key": "race-idem-f14"}
+    before = client.get("/products/2").json()["stock_available"]
+
+    def _place():
+        c = TestClient(client.app)
+        return c.post(
+            "/orders",
+            headers=headers,
+            json={"items": [{"product_id": 2, "quantity": 2}]},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [f.result() for f in [pool.submit(_place), pool.submit(_place)]]
+
+    assert all(r.status_code == 201 for r in responses)
+    assert responses[0].json()["id"] == responses[1].json()["id"], (
+        "Concurrent idempotent requests must return identical order ID"
+    )
+    after = client.get("/products/2").json()["stock_available"]
+    assert after == before - 2, "Concurrent idempotent requests must decrement stock once"
+
+
+def test_f15_metamorphic_price_filter_subset_invariant(client: TestClient) -> None:
+    broad = client.get("/products?min_price=50&max_price=1200")
+    narrow = client.get("/products?min_price=100&max_price=500")
+    assert broad.status_code == 200 and narrow.status_code == 200
+    broad_ids = {p["id"] for p in broad.json()}
+    narrow_items = narrow.json()
+    narrow_ids = {p["id"] for p in narrow_items}
+    assert len(narrow_items) > 0
+    assert narrow_ids <= broad_ids, "Narrow price range must be a subset of broad range"
+    assert all(100.0 <= p["price"] <= 500.0 for p in narrow_items)
+
+
+def test_f16_metamorphic_sort_reversal_invariant(client: TestClient) -> None:
+    asc = client.get("/products?sort_by=price&order=asc")
+    desc = client.get("/products?sort_by=price&order=desc")
+    assert asc.status_code == 200 and desc.status_code == 200
+    asc_items = asc.json()
+    desc_items = desc.json()
+    assert len(desc_items) == len(asc_items) >= 2
+    assert [p["id"] for p in reversed(desc_items)] == [p["id"] for p in asc_items]
+    assert [p["price"] for p in reversed(desc_items)] == [p["price"] for p in asc_items]

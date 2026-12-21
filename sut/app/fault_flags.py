@@ -1,4 +1,4 @@
-"""Isolated fault switchboard for controlled semantic fault injection (F01..F12)."""
+"""Isolated fault switchboard for controlled semantic fault injection (F01..F16)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 from contextlib import contextmanager
 from typing import Iterator
 
-ALL_FAULT_IDS: tuple[str, ...] = tuple(f"F{i:02d}" for i in range(1, 13))
+ALL_FAULT_IDS: tuple[str, ...] = tuple(f"F{i:02d}" for i in range(1, 17))
 
 
 class FaultSwitchboard:

@@ -1,10 +1,12 @@
-"""Business services with controlled semantic fault injection points (F01..F12)."""
+"""Business services with controlled semantic fault injection points (F01..F16)."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import threading
+import time
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from sut.app.fault_flags import fault_switchboard
@@ -20,6 +22,9 @@ from sut.app.schemas import (
 SHIPPING_FEE = 15.00
 TAX_RATE = 0.10
 
+_ORDER_MUTEX = threading.Lock()
+_RACE_COMMIT_LOCK = threading.Lock()
+
 
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
@@ -28,7 +33,13 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 
 def list_products(
-    db: Session, *, limit: int = 20, sort_by: str | None = None, order: str = "asc"
+    db: Session,
+    *,
+    limit: int = 20,
+    sort_by: str | None = None,
+    order: str = "asc",
+    min_price: float | None = None,
+    max_price: float | None = None,
 ) -> list[Product]:
     # F02: Pagination boundary fault (allows limit=0 or limit>100 with 200 OK)
     if not fault_switchboard.is_active("F02"):
@@ -36,18 +47,39 @@ def list_products(
             raise HTTPException(status_code=422, detail="limit must be between 1 and 100")
 
     stmt = select(Product).where(Product.is_deleted.is_(False))
+    if min_price is not None and max_price is not None:
+        # F15: Metamorphic filter subset violation (OR instead of AND widens narrow range)
+        if fault_switchboard.is_active("F15"):
+            stmt = stmt.where(or_(Product.price >= min_price, Product.price <= max_price))
+        else:
+            stmt = stmt.where(Product.price >= min_price, Product.price <= max_price)
+    else:
+        if min_price is not None:
+            stmt = stmt.where(Product.price >= min_price)
+        if max_price is not None:
+            stmt = stmt.where(Product.price <= max_price)
+
     if sort_by == "price":
         # F06: Multi-parameter interaction fault (ignores order=desc when sort_by=price)
         if order == "desc" and not fault_switchboard.is_active("F06"):
-            stmt = stmt.order_by(Product.price.desc())
+            stmt = stmt.order_by(Product.price.desc(), Product.id.desc())
         else:
-            stmt = stmt.order_by(Product.price.asc())
+            stmt = stmt.order_by(Product.price.asc(), Product.id.asc())
     else:
         stmt = stmt.order_by(Product.id.asc())
 
     if limit > 0:
         stmt = stmt.limit(limit)
-    return list(db.scalars(stmt).all())
+    results = list(db.scalars(stmt).all())
+    # F16: Metamorphic sort reversal completeness violation (drops last element on desc)
+    if (
+        sort_by == "price"
+        and order == "desc"
+        and fault_switchboard.is_active("F16")
+        and len(results) > 1
+    ):
+        return results[:-1]
+    return results
 
 
 def create_product(db: Session, payload: ProductCreate) -> Product:
@@ -123,15 +155,16 @@ def apply_coupon(db: Session, payload: CouponApplyRequest) -> CouponApplyRespons
     )
 
 
-def create_order(
+def _create_order_impl(
     db: Session,
     *,
     customer_username: str,
     payload: OrderCreateRequest,
     idempotency_key: str | None = None,
+    skip_idempotency_check: bool = False,
 ) -> Order:
     # F12: Idempotency violation (ignores Idempotency-Key when fault is active)
-    if idempotency_key and not fault_switchboard.is_active("F12"):
+    if not skip_idempotency_check and idempotency_key and not fault_switchboard.is_active("F12"):
         existing_order = db.scalar(
             select(Order).where(Order.idempotency_key == idempotency_key)
         )
@@ -177,7 +210,7 @@ def create_order(
     effective_shipping = SHIPPING_FEE * 2 if fault_switchboard.is_active("F04") else SHIPPING_FEE
     order_total = round(taxable + tax_amount + effective_shipping, 2)
 
-    stored_key = None if fault_switchboard.is_active("F12") else idempotency_key
+    stored_key = None if (skip_idempotency_check or fault_switchboard.is_active("F12")) else idempotency_key
     order = Order(
         customer_username=customer_username,
         status="PENDING",
@@ -214,6 +247,115 @@ def create_order(
     db.commit()
     db.refresh(order)
     return order
+
+
+def create_order(
+    db: Session,
+    *,
+    customer_username: str,
+    payload: OrderCreateRequest,
+    idempotency_key: str | None = None,
+) -> Order:
+    # F13: Concurrency / TOCTOU stock overselling race condition
+    if fault_switchboard.is_active("F13"):
+        if idempotency_key:
+            existing = db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
+            if existing is not None:
+                return existing
+        observed_stocks: dict[int, int] = {}
+        for item in payload.items:
+            product = db.scalar(
+                select(Product).where(Product.id == item.product_id, Product.is_deleted.is_(False))
+            )
+            if product is None:
+                raise HTTPException(status_code=404, detail=f"Product {item.product_id} not found")
+            if item.quantity > product.stock_available:
+                raise HTTPException(status_code=400, detail="Insufficient stock")
+            observed_stocks[product.id] = product.stock_available
+        db.rollback()
+        time.sleep(0.05)
+        with _RACE_COMMIT_LOCK:
+            subtotal = 0.0
+            line_records: list[tuple[Product, int, float]] = []
+            for item in payload.items:
+                product = db.scalar(
+                    select(Product).where(Product.id == item.product_id, Product.is_deleted.is_(False))
+                )
+                if product is None:
+                    raise HTTPException(status_code=404, detail=f"Product {item.product_id} not found")
+                line_gross = round(product.price * item.quantity, 2)
+                subtotal += line_gross
+                line_records.append((product, item.quantity, line_gross))
+            subtotal = round(subtotal, 2)
+            discount_rate = 0.0
+            discount_amount = 0.0
+            if payload.coupon_code:
+                applied = apply_coupon(
+                    db, CouponApplyRequest(code=payload.coupon_code, subtotal=subtotal)
+                )
+                discount_rate = applied.discount_percent / 100.0
+                discount_amount = applied.discount_applied
+            taxable = round(max(0.0, subtotal - discount_amount), 2)
+            tax_amount = round(taxable * TAX_RATE, 2)
+            order_total = round(taxable + tax_amount + SHIPPING_FEE, 2)
+            order = Order(
+                customer_username=customer_username,
+                status="PENDING",
+                subtotal=subtotal,
+                discount_amount=discount_amount,
+                tax_amount=tax_amount,
+                shipping_fee=SHIPPING_FEE,
+                order_total=order_total,
+                idempotency_key=idempotency_key,
+            )
+            db.add(order)
+            db.flush()
+            for product, qty, line_gross in line_records:
+                final_price = round(line_gross * (1.0 - discount_rate), 2)
+                db.add(
+                    OrderItem(
+                        order_id=order.id,
+                        product_id=product.id,
+                        quantity=qty,
+                        unit_price=product.price,
+                        final_price=max(0.0, final_price),
+                    )
+                )
+                # Stale stock write using pre-sleep observed_stocks -> overselling
+                product.stock_available = max(0, observed_stocks[product.id] - qty)
+            db.commit()
+            db.refresh(order)
+            return order
+
+    # F14: Concurrent idempotency race (sequential replay passes, concurrent requests double-order)
+    if fault_switchboard.is_active("F14"):
+        if idempotency_key:
+            existing = db.scalar(select(Order).where(Order.idempotency_key == idempotency_key))
+            if existing is not None:
+                return existing
+        db.rollback()
+        time.sleep(0.05)
+        with _RACE_COMMIT_LOCK:
+            already_committed = (
+                db.scalar(select(Order).where(Order.idempotency_key == idempotency_key)) is not None
+                if idempotency_key
+                else False
+            )
+            return _create_order_impl(
+                db,
+                customer_username=customer_username,
+                payload=payload,
+                idempotency_key=idempotency_key,
+                skip_idempotency_check=already_committed,
+            )
+
+    with _ORDER_MUTEX:
+        return _create_order_impl(
+            db,
+            customer_username=customer_username,
+            payload=payload,
+            idempotency_key=idempotency_key,
+        )
 
 
 def get_order(

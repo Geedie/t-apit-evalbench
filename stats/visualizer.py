@@ -10,8 +10,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-def generate_charts(units: list[dict], entropy_weights: dict[str, float], charts_dir: Path) -> list[str]:
-    """Generates 3 publication-ready PNG figures into charts_dir and returns filenames."""
+def generate_charts(
+    units: list[dict],
+    entropy_weights: dict[str, float],
+    charts_dir: Path,
+    pareto_analysis: dict | None = None,
+) -> list[str]:
+    """Generates 4 publication-ready PNG figures into charts_dir and returns filenames."""
     charts_dir.mkdir(parents=True, exist_ok=True)
     generated: list[str] = []
 
@@ -71,5 +76,66 @@ def generate_charts(units: list[dict], entropy_weights: dict[str, float], charts
     fig.savefig(p3, dpi=150)
     plt.close(fig)
     generated.append(p3.name)
+
+    # 4. Pareto Frontier (Trustworthiness vs. Tokens & Latency)
+    ai_units = [u for u in units if u.get("unit_id") != "human_baseline"]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.8))
+    tok_front_ids = set((pareto_analysis or {}).get("trustworthiness_vs_tokens", {}).get("frontier_unit_ids", []))
+    lat_front_ids = set((pareto_analysis or {}).get("trustworthiness_vs_latency", {}).get("frontier_unit_ids", []))
+
+    for ax, x_field, x_label, front_ids in (
+        (ax1, "avg_tokens_per_run", "Average Tokens per Run", tok_front_ids),
+        (ax2, "mean_latency_ms", "Mean Generation Latency (ms)", lat_front_ids),
+    ):
+        pts = [
+            (
+                u["unit_id"].replace("commercial-llm-profile::", "LLM:").replace("quantized-slm-q4-profile::", "SLM:"),
+                float(u.get(x_field, 0.0)),
+                float(u["metrics"]["t_apit_abs"]),
+                u["unit_id"] in front_ids,
+            )
+            for u in ai_units
+        ]
+        dom_pts = [p for p in pts if not p[3]]
+        front_pts = sorted([p for p in pts if p[3]], key=lambda p: p[1])
+        if dom_pts:
+            ax.scatter(
+                [p[1] for p in dom_pts],
+                [p[2] for p in dom_pts],
+                c="#64748b",
+                s=55,
+                alpha=0.75,
+                label="Dominated",
+            )
+        if front_pts:
+            ax.plot(
+                [p[1] for p in front_pts],
+                [p[2] for p in front_pts],
+                linestyle="--",
+                color="#dc2626",
+                alpha=0.75,
+            )
+            ax.scatter(
+                [p[1] for p in front_pts],
+                [p[2] for p in front_pts],
+                c="#dc2626",
+                marker="*",
+                s=150,
+                label="Pareto Frontier",
+            )
+        for lbl, px, py, _ in pts:
+            ax.annotate(lbl, (px, py), textcoords="offset points", xytext=(4, 4), fontsize=7)
+        ax.axhline(0.75, linestyle=":", color="#059669", linewidth=1.2, label="Gate (0.75)")
+        ax.set_xlabel(x_label)
+        ax.set_ylabel("T-APIT_abs")
+        ax.set_ylim(0.35, 1.08)
+        ax.grid(True, linestyle="--", alpha=0.35)
+        ax.legend(fontsize=8)
+    fig.suptitle("Pareto Frontier: Trustworthiness (T-APIT_abs) vs. Cost & Latency")
+    fig.tight_layout()
+    p4 = charts_dir / "pareto_frontier.png"
+    fig.savefig(p4, dpi=150)
+    plt.close(fig)
+    generated.append(p4.name)
 
     return generated

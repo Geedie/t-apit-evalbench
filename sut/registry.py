@@ -48,6 +48,9 @@ def get_sut_target(name: str = "order_inventory") -> SUTTarget:
                 "EXPIRED20",
                 "cancel",
                 "Idempotency-Key",
+                "min_price",
+                "max_price",
+                "ThreadPoolExecutor",
             ),
         )
     if name == "petclinic":

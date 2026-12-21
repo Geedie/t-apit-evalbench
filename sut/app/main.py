@@ -130,8 +130,17 @@ def create_app() -> FastAPI:
         limit: int = Query(default=20),
         sort_by: str | None = Query(default=None),
         order: str = Query(default="asc"),
+        min_price: float | None = Query(default=None, ge=0.0),
+        max_price: float | None = Query(default=None, ge=0.0),
     ):
-        return services.list_products(db, limit=limit, sort_by=sort_by, order=order)
+        return services.list_products(
+            db,
+            limit=limit,
+            sort_by=sort_by,
+            order=order,
+            min_price=min_price,
+            max_price=max_price,
+        )
 
     @app.post("/products", response_model=ProductOut, status_code=201)
     def post_product(
