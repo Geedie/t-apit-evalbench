@@ -31,6 +31,8 @@ ENTRYPOINT ["pytest"]
 CMD ["-v"]
 
 FROM base AS runtime
+ENV MPLCONFIGDIR=/tmp/matplotlib \
+    TMPDIR=/tmp
 RUN pip install --no-cache-dir ".[docker]" && \
     useradd --create-home --shell /bin/bash appuser && \
     mkdir -p /reports && \
@@ -41,3 +43,10 @@ VOLUME ["/reports"]
 
 ENTRYPOINT ["t-apit-eval"]
 CMD ["run", "--provider", "replay", "--runs", "3", "--output", "/reports", "--enforce-gate"]
+
+FROM runtime AS sut-server
+EXPOSE 8000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
+    CMD python -c "import http.client, sys; c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=2); c.request('GET', '/readyz'); sys.exit(0 if c.getresponse().status == 200 else 1)"
+ENTRYPOINT ["uvicorn"]
+CMD ["sut.app.main:app", "--host", "0.0.0.0", "--port", "8000"]

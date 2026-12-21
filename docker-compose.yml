@@ -1,13 +1,41 @@
+x-hardened: &hardened
+  init: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+networks:
+  evalbench-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+
 services:
   evalbench:
+    <<: *hardened
+    image: t-apit-evalbench:local
     build:
       context: .
       target: runtime
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    mem_limit: 1g
+    read_only: true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+          pids: 256
+    networks:
+      - evalbench-net
     volumes:
       - ./reports:/reports
     extra_hosts:
@@ -15,37 +43,112 @@ services:
     environment:
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       - EVALBENCH_DATABASE_URL=${EVALBENCH_DATABASE_URL:-}
+      - MPLCONFIGDIR=/tmp/matplotlib
+      - TMPDIR=/tmp
     command: ["run", "--provider", "replay", "--runs", "5", "--output", "/reports", "--enforce-gate"]
 
+  evalbench-sut:
+    <<: *hardened
+    profiles: ["serve"]
+    build:
+      context: .
+      target: sut-server
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+          pids: 128
+    networks:
+      - evalbench-net
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - EVALBENCH_DATABASE_URL=${EVALBENCH_DATABASE_URL:-sqlite:////tmp/evalbench_sut.db}
+      - TMPDIR=/tmp
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import http.client, sys; c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=2); c.request('GET', '/readyz'); sys.exit(0 if c.getresponse().status == 200 else 1)",
+        ]
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 10
+
   evalbench-test:
+    <<: *hardened
     profiles: ["test"]
     build:
       context: .
       target: test
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    mem_limit: 1g
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+          pids: 256
+    networks:
+      - evalbench-net
     command: ["-v"]
 
   postgres:
     profiles: ["postgres"]
     image: postgres:16-alpine
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+          pids: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - evalbench-net
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
     environment:
-      POSTGRES_USER: evalbench
-      POSTGRES_PASSWORD: evalbench_dev_password
-      POSTGRES_DB: evalbench_sut
+      POSTGRES_USER: ${POSTGRES_USER:-evalbench}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evalbench_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-evalbench_sut}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U evalbench -d evalbench_sut"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-evalbench} -d ${POSTGRES_DB:-evalbench_sut}"]
       interval: 5s
       timeout: 3s
       retries: 10
 
   redis:
+    <<: *hardened
     profiles: ["redis"]
     image: redis:7-alpine
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+          pids: 64
+    networks:
+      - evalbench-net
+    volumes:
+      - redis_data:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

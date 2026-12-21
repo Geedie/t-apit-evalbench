@@ -55,10 +55,21 @@ jobs:
     permissions:
       contents: read
       packages: write
+      security-events: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+      - name: Validate Compose configuration
+        run: docker compose -f docker-compose.yml config --quiet
+      - name: Validate Kubernetes manifests
+        run: |
+          docker run --rm -v "${{ github.workspace }}/k8s:/k8s:ro" ghcr.io/yannh/kubeconform:v0.6.7 -summary -strict -ignore-filename-pattern 'kustomization\.yaml|README\.md' /k8s
       - name: Smoke-build & run runtime image
         uses: docker/build-push-action@v6
         with:
@@ -71,14 +82,45 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Verify container entrypoint
         run: docker run --rm t-apit-evalbench:smoke --help
-      - name: Trivy scan runtime image
+      - name: Smoke-build & verify sut-server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: sut-server
+          load: true
+          push: false
+          tags: t-apit-evalbench-sut:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify SUT readiness probe
+        run: |
+          CID=$(docker run -d --rm --read-only --tmpfs /tmp -e EVALBENCH_DATABASE_URL=sqlite:////tmp/evalbench_sut.db -p 127.0.0.1:8000:8000 t-apit-evalbench-sut:smoke)
+          trap "docker stop -t 5 $CID >/dev/null 2>&1 || true" EXIT
+          READY=0
+          for i in $(seq 1 15); do
+            if docker exec "$CID" python -c "import http.client, sys; c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=2); c.request('GET', '/readyz'); sys.exit(0 if c.getresponse().status == 200 else 1)" 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          test "$READY" -eq 1
+      - name: Trivy scan runtime image (SARIF + enforce CRITICAL)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: "t-apit-evalbench:smoke"
-          format: "table"
-          exit-code: "0"
+          format: "sarif"
+          output: "trivy-evalbench.sarif"
+          exit-code: "1"
           ignore-unfixed: true
-          severity: "CRITICAL,HIGH"
+          severity: "CRITICAL"
+      - name: Upload Trivy SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: "trivy-evalbench.sarif"
+          category: "trivy-t-apit-evalbench"
       - name: Normalize lowercase registry owner
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.fork != true
         id: owner
@@ -103,6 +145,21 @@ jobs:
           tags: |
             ghcr.io/${{ steps.owner.outputs.lc }}/t-apit-evalbench:latest
             ghcr.io/${{ steps.owner.outputs.lc }}/t-apit-evalbench:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Publish multi-arch sut-server image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.fork != true
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: sut-server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          sbom: true
+          tags: |
+            ghcr.io/${{ steps.owner.outputs.lc }}/t-apit-evalbench-sut:latest
+            ghcr.io/${{ steps.owner.outputs.lc }}/t-apit-evalbench-sut:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
