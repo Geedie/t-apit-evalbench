@@ -105,30 +105,23 @@ jobs:
             sleep 1
           done
           test "$READY" -eq 1
-      - name: Trivy scan runtime image (SARIF + enforce CRITICAL)
+      - name: Trivy scan runtime image (enforce CRITICAL)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "t-apit-evalbench:smoke"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL"
+      - name: Generate Trivy SARIF report (runtime image)
+        if: always()
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: "t-apit-evalbench:smoke"
           format: "sarif"
           output: "trivy-evalbench.sarif"
-          exit-code: "1"
+          exit-code: "0"
           ignore-unfixed: true
-          severity: "CRITICAL"
-      - name: Print Trivy SARIF findings on failure
-        if: failure()
-        run: |
-          python3 - <<'PY'
-          import json, pathlib
-          p = pathlib.Path("trivy-evalbench.sarif")
-          if p.exists():
-              sarif = json.loads(p.read_text(encoding="utf-8"))
-              for run in sarif.get("runs", []):
-                  for r in run.get("results", []):
-                      level = r.get("level", "error")
-                      rule_id = r.get("ruleId")
-                      msg = " ".join((r.get("message", {}).get("text", "")).split())[:300]
-                      print(f"[{level}] {rule_id}: {msg}")
-          PY
       - name: Upload Trivy SARIF
         if: always()
         continue-on-error: true
