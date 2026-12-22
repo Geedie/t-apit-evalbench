@@ -21,7 +21,8 @@ COPY evalbench ./evalbench
 COPY fault_catalog ./fault_catalog
 
 FROM base AS test
-RUN pip install --no-cache-dir ".[docker,dev]"
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir ".[docker,dev]"
 COPY tests ./tests
 RUN useradd --create-home --shell /bin/bash appuser && \
     mkdir -p /reports && \
@@ -33,7 +34,11 @@ CMD ["-v"]
 FROM base AS runtime
 ENV MPLCONFIGDIR=/tmp/matplotlib \
     TMPDIR=/tmp
-RUN pip install --no-cache-dir ".[docker]" && \
+RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir ".[docker]" && \
     useradd --create-home --shell /bin/bash appuser && \
     mkdir -p /reports && \
     chown -R appuser:appuser /app /reports

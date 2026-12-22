@@ -117,16 +117,18 @@ jobs:
       - name: Print Trivy SARIF findings on failure
         if: failure()
         run: |
-          python3 -c '
+          python3 - <<'PY'
           import json, pathlib
           p = pathlib.Path("trivy-evalbench.sarif")
           if p.exists():
               sarif = json.loads(p.read_text(encoding="utf-8"))
               for run in sarif.get("runs", []):
                   for r in run.get("results", []):
+                      level = r.get("level", "error")
+                      rule_id = r.get("ruleId")
                       msg = " ".join((r.get("message", {}).get("text", "")).split())[:300]
-                      print(f"[{r.get(\"level\", \"error\")}] {r.get(\"ruleId\")}: {msg}")
-          '
+                      print(f"[{level}] {rule_id}: {msg}")
+          PY
       - name: Upload Trivy SARIF
         if: always()
         continue-on-error: true
