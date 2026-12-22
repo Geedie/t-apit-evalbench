@@ -157,9 +157,6 @@ def _run_inprocess_once(
 ) -> tuple[bool, dict[str, float], float, float]:
     """Runs all test_* functions in-process against a clean isolated SUT."""
     sut_target = target or get_sut_target("order_inventory")
-    app = sut_target.create_app_fn(fault_id)
-    tracker = app.state.coverage_tracker
-    tracker.reset()
     cov: coverage.Coverage | None = None
     if measure_cov:
         resolved_source = _resolve_coverage_source(sut_target.coverage_source)
@@ -168,7 +165,12 @@ def _run_inprocess_once(
 
     all_passed = True
     executed = 0
+    tracker = None
+    oc_summary = {"oc_2xx": 0.0, "oc_4xx": 0.0, "oc_combined": 0.0}
     try:
+        app = sut_target.create_app_fn(fault_id)
+        tracker = app.state.coverage_tracker
+        tracker.reset()
         funcs = _load_test_functions(test_file)
         if not funcs:
             all_passed = False
@@ -216,7 +218,8 @@ def _run_inprocess_once(
         if cov is not None:
             cov.stop()
 
-    oc_summary = tracker.summary()
+    if tracker is not None:
+        oc_summary = tracker.summary()
     lc, bc = (0.0, 0.0)
     if cov is not None and executed > 0:
         lc, bc = _extract_line_branch_coverage(cov, sut_target.coverage_file_markers)

@@ -28,7 +28,7 @@ jobs:
       - name: Run ruff lint check
         run: ruff check .
       - name: Run mypy type check
-        run: mypy evalbench/spec_drift.py sut/app/main.py
+        run: mypy evalbench/spec_drift.py evalbench/baseline_gate.py sut/app/main.py
       - name: Check continuous OpenAPI spec-test drift
         run: |
           t-apit-eval check-drift --sut order_inventory --enforce-gate --output reports
@@ -114,6 +114,19 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: "CRITICAL"
+      - name: Print Trivy SARIF findings on failure
+        if: failure()
+        run: |
+          python3 -c '
+          import json, pathlib
+          p = pathlib.Path("trivy-evalbench.sarif")
+          if p.exists():
+              sarif = json.loads(p.read_text(encoding="utf-8"))
+              for run in sarif.get("runs", []):
+                  for r in run.get("results", []):
+                      msg = " ".join((r.get("message", {}).get("text", "")).split())[:300]
+                      print(f"[{r.get(\"level\", \"error\")}] {r.get(\"ruleId\")}: {msg}")
+          '
       - name: Upload Trivy SARIF
         if: always()
         continue-on-error: true
