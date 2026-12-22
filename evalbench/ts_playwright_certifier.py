@@ -313,12 +313,48 @@ def certify_playwright_suite(
     gates_summary_path: Path | None = None,
     invariants_config_path: Path | None = None,
     emit_sarif: bool = False,
+    changed_files: list[Path] | None = None,
 ) -> int:
     """Audits all .spec.ts files under suite_dir and emits unified_governance_report.{json,md}."""
     output_dir.mkdir(parents=True, exist_ok=True)
     spec_files = sorted(suite_dir.rglob("*.spec.ts"))
     if not spec_files:
         raise FileNotFoundError(f"No .spec.ts files found in {suite_dir}")
+
+    scope = "full"
+    if changed_files is not None:
+        scope = "changed_files"
+        resolved_changed = {p.resolve() for p in changed_files}
+        spec_files = [f for f in spec_files if f.resolve() in resolved_changed]
+        if not spec_files:
+            empty_payload = {
+                "schema_version": "1.0.0",
+                "scope": scope,
+                "skipped_reason": "no_matching_spec_files",
+                "suite_dir": str(suite_dir),
+                "spec_files_count": 0,
+                "total_loc": 0,
+                "t_apit_abs": 1.0,
+                "quality_gate": {"passed": True, "violations": []},
+                "files": [],
+            }
+            (output_dir / "unified_governance_report.json").write_text(
+                json.dumps(empty_payload, indent=2), encoding="utf-8"
+            )
+            (output_dir / "unified_governance_report.md").write_text(
+                "# Unified Cross-Project Governance Report (Generate -> Govern -> Certify)\n\n"
+                "- Scope: `changed_files` (`0` matching `.spec.ts` files — skipped)\n"
+                "- Quality Gate: **PASS**\n",
+                encoding="utf-8",
+            )
+            if emit_sarif:
+                write_sarif_report(
+                    output_dir / "unified_governance_report.sarif.json",
+                    tool_name="t-apit-evalbench-playwright-certifier",
+                    rules=[],
+                    results=[],
+                )
+            return 0
 
     per_file_reports: list[dict] = []
     dists: list[dict[str, float]] = []
@@ -389,8 +425,12 @@ def certify_playwright_suite(
     static_stability = (
         0.0 if total_blocks == 0 else max(0.0, 1.0 - (total_skipped_or_focused / total_blocks))
     )
-    d_sc = round(cov_ratio, 4)
-    d_so = round(0.5 * cov_ratio + 0.5 * non_trivial_ratio, 4)
+    if scope == "changed_files":
+        d_sc = round(non_trivial_ratio, 4)
+        d_so = round(non_trivial_ratio, 4)
+    else:
+        d_sc = round(cov_ratio, 4)
+        d_so = round(0.5 * cov_ratio + 0.5 * non_trivial_ratio, 4)
 
     d_ev = 1.0 if total_blocks > 0 else 0.0
     nfr = 1.0
@@ -438,6 +478,7 @@ def certify_playwright_suite(
 
     payload = {
         "schema_version": "1.0.0",
+        "scope": scope,
         "suite_dir": str(suite_dir),
         "spec_files_count": len(spec_files),
         "total_loc": total_loc,

@@ -9,6 +9,7 @@ import sys
 from itertools import combinations
 from pathlib import Path
 
+from evalbench.baseline_gate import run_baseline_comparison
 from evalbench.py_suite_auditor import audit_python_suite
 from evalbench.reporting import write_benchmark_reports
 from evalbench.spec_drift import check_sut_drift
@@ -682,6 +683,7 @@ def main() -> None:
     cert_p.add_argument("--invariants-config", type=Path, default=None)
     cert_p.add_argument("--output", type=Path, default=Path("reports"))
     cert_p.add_argument("--sarif", action="store_true")
+    cert_p.add_argument("--changed-files", nargs="+", type=Path, default=None)
 
     audit_p = sub.add_parser("audit-python", help="Audit an external Python pytest API suite")
     audit_p.add_argument("--suite-dir", type=Path, required=True)
@@ -689,6 +691,18 @@ def main() -> None:
     audit_p.add_argument("--enforce-gate", action="store_true")
     audit_p.add_argument("--sarif", action="store_true")
     audit_p.add_argument("--execute", action="store_true")
+    audit_p.add_argument("--changed-files", nargs="+", type=Path, default=None)
+
+    cmp_p = sub.add_parser(
+        "compare-baseline",
+        help="Enforce zero-regression gate comparing current report against baseline",
+    )
+    cmp_p.add_argument("--current", type=Path, required=True)
+    cmp_p.add_argument("--baseline", type=Path, required=True)
+    cmp_p.add_argument("--max-drop", type=float, default=0.02)
+    cmp_p.add_argument("--max-oes-drop", type=float, default=0.02)
+    cmp_p.add_argument("--output", type=Path, default=None)
+    cmp_p.add_argument("--json", action="store_true")
 
     drift_p = sub.add_parser("check-drift", help="Detect OpenAPI spec-vs-test drift")
     drift_p.add_argument(
@@ -732,6 +746,7 @@ def main() -> None:
                 gates_summary_path=args.gates_summary,
                 invariants_config_path=args.invariants_config,
                 emit_sarif=args.sarif,
+                changed_files=args.changed_files,
             )
         )
     if args.command == "audit-python":
@@ -742,8 +757,29 @@ def main() -> None:
                 enforce_gate=args.enforce_gate,
                 emit_sarif=args.sarif,
                 execute=args.execute,
+                changed_files=args.changed_files,
             )
         )
+    if args.command == "compare-baseline":
+        code, report = run_baseline_comparison(
+            args.current,
+            args.baseline,
+            output_dir=args.output,
+            max_t_apit_drop=args.max_drop,
+            max_oes_drop=args.max_oes_drop,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            verdict = "PASS" if report["passed"] else "FAIL"
+            print(
+                f"Baseline Regression Gate: {verdict} "
+                f"(T-APIT {report['t_apit_baseline']:.4f} -> {report['t_apit_current']:.4f}, "
+                f"delta={report['t_apit_delta']:+.4f})"
+            )
+            for v in report["violations"]:
+                print(f"  - {v}", file=sys.stderr)
+        sys.exit(code)
     if args.command == "check-drift":
         code, report = check_sut_drift(
             args.sut,

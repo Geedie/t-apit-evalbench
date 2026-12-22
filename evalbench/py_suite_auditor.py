@@ -36,10 +36,46 @@ def audit_python_suite(
     enforce_gate: bool = False,
     emit_sarif: bool = False,
     execute: bool = False,
+    changed_files: list[Path] | None = None,
 ) -> int:
     """Audits Python pytest API test files and emits python_audit_report.{json,md}."""
     files = _collect_python_test_files(suite_path)
     output_dir.mkdir(parents=True, exist_ok=True)
+    scope = "full"
+    if changed_files is not None:
+        scope = "changed_files"
+        resolved_changed = {p.resolve() for p in changed_files}
+        files = [f for f in files if f.resolve() in resolved_changed]
+        if not files:
+            empty_payload = {
+                "schema_version": "1.0.0",
+                "scope": scope,
+                "skipped_reason": "no_matching_test_files",
+                "mode": "static_only",
+                "suite_path": str(suite_path),
+                "files_count": 0,
+                "total_loc": 0,
+                "t_apit_abs": 1.0,
+                "quality_gate": {"passed": True, "violations": []},
+                "files": [],
+            }
+            (output_dir / "python_audit_report.json").write_text(
+                json.dumps(empty_payload, indent=2), encoding="utf-8"
+            )
+            (output_dir / "python_audit_report.md").write_text(
+                "# Python API Test Suite Audit Report (`T-APIT` Static Gate)\n\n"
+                "- Scope: `changed_files` (`0` matching test files — skipped)\n"
+                "- Quality Gate: **PASS**\n",
+                encoding="utf-8",
+            )
+            if emit_sarif:
+                write_sarif_report(
+                    output_dir / "python_audit_report.sarif.json",
+                    tool_name="t-apit-evalbench-python-auditor",
+                    rules=[],
+                    results=[],
+                )
+            return 0
 
     codes: list[str] = []
     per_file: list[dict] = []
@@ -133,6 +169,7 @@ def audit_python_suite(
 
     payload = {
         "schema_version": "1.0.0",
+        "scope": scope,
         "mode": audit_mode,
         "suite_path": str(suite_path),
         "files_count": len(files),

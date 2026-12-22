@@ -1,5 +1,8 @@
 # AGENTS.md — T-APIT EvalBench (Dự án 01 — Python Stack)
 
+> **3-AI Collaboration Entry (ChatGPT / Codex — Coder + Reviewer):**
+> Đọc [`_ai/RULES.md`](./_ai/RULES.md), [`_ai/ARCHITECTURE.md`](./_ai/ARCHITECTURE.md), [`_ai/TASKS.md`](./_ai/TASKS.md), và [`_ai/skills/INDEX.md`](./_ai/skills/INDEX.md) trước khi sửa mã. Chỉ đọc các file trong `Read Scope` của `_ai/tasks/<TASK-ID>/spec.md`, không tự sửa Shared Contracts (chỉ đọc), ghi file nháp vào `_ai/sandbox/gpt/`, và review chéo trong `review.md` bằng `[BLOCKER]`/`[WARN]`/`[NIT]`.
+
 Nền tảng đánh giá độ tin cậy đa chiều (`T-APIT_abs`, `T-APIT_ent`, `OES`, `SCE`, `S_JSD`, `P25`) cho bộ kiểm thử REST API sinh bởi AI/LLM (khoảng trống nghiên cứu `G1`–`G4`).
 
 ## 1. Tech Stack & Cấu Trúc Thư Mục

@@ -8,3 +8,6 @@ __pycache__/
 .hypothesis/
 reports/
 _site/
+_ai/
+references/
+docs/
