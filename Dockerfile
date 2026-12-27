@@ -1,4 +1,4 @@
-FROM python:3.12-slim AS base
+FROM python:3.15-slim AS base
 
 LABEL org.opencontainers.image.title="t-apit-evalbench" \
       org.opencontainers.image.description="Multidimensional Reliability & Semantic Oracle Evaluation Benchmark for AI-Generated REST API Tests" \
